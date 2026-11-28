@@ -216,6 +216,7 @@ public sealed partial class FrepPicker : MouseCallback
         }
         if (p.Session is { } r)
         {
+            // In a selection session clicks accumulate (a second click on a chosen blend unchooses it).
             SessionPick(p.Doc, r);
             return;
         }
