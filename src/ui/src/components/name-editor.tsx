@@ -6,7 +6,7 @@ import type { Id } from '@/bridge/protocol'
 export function NameEditor(props: { id: Id; label: string; place: string; className?: string }) {
   const { id, label, place } = props
   const renaming = useHost((s) => s.renaming)
-  const editing = renaming?.id === id && (renaming.place === null || renaming.place === place)
+  const editing = renaming?.id === id && (renaming.place === place || (renaming.place === null && place !== 'inspector'))
 
   if (editing) return <NameInput key={renaming.seq} id={id} label={label} className={props.className} />
   return (
