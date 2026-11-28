@@ -1,5 +1,5 @@
 import { Check, ChevronRight, Copy, Crown, Eye, EyeOff, FolderPlus, Lock, Pencil, Trash2, Ungroup } from 'lucide-react'
-import { useEffect, useRef, useState, type DragEvent, type MouseEvent } from 'react'
+import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react'
 import { cn } from '@/lib/utils'
 import { BrandIcon, NodeIcon } from '@/components/brand-icon'
 import { BlendHint } from '@/components/blend-hint'
@@ -51,25 +51,82 @@ export function SceneTree(props: {
     })
 
   const [drag, setDragState] = useState<Drag | null>(null)
-  const [drop, setDrop] = useState<Drop | null>(null)
+  const [drop, setDropState] = useState<Drop | null>(null)
   const dragRef = useRef<Drag | null>(null)
-  const dragTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const setDrag = (d: Drag | null) => {
-    dragRef.current = d
-    if (dragTimer.current) clearTimeout(dragTimer.current)
-    dragTimer.current = setTimeout(() => {
-      dragTimer.current = null
-      setDragState(d)
-    }, 0)
+  const dropRef = useRef<Drop | null>(null)
+  const pending = useRef<{ drag: Drag; x: number; y: number } | null>(null)
+  const targets = useRef(new Map<string, Target>())
+  const clickBlocked = useRef(false)
+  const [register] = useState(() => (path: string, target: Target | null) => {
+    if (target) targets.current.set(path, target)
+    else targets.current.delete(path)
+  })
+  const setDrop = (d: Drop | null) => {
+    if (dropRef.current?.path === d?.path && dropRef.current?.zone === d?.zone) return
+    dropRef.current = d
+    setDropState(d)
   }
   const endDrag = () => {
+    pending.current = null
     dragRef.current = null
-    if (dragTimer.current) clearTimeout(dragTimer.current)
-    dragTimer.current = null
     setDragState(null)
     setDrop(null)
   }
-  const dnd: Dnd = { drag, current: () => dragRef.current, drop, setDrag, setDrop, endDrag }
+  const hit = (x: number, y: number, d: Drag): Drop | null => {
+    const el = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-drop-path]')
+    if (!el) return null
+    const path = el.dataset.dropPath ?? ''
+    if (path === '') return d.from && !d.stuck ? { path: '', zone: 'root' } : null
+    const target = targets.current.get(path)
+    const r = el.getBoundingClientRect()
+    const zone = target?.zone((y - r.top) / r.height, d) ?? null
+    return zone ? { path, zone } : null
+  }
+  useEffect(() => {
+    const move = (e: globalThis.PointerEvent) => {
+      const p = pending.current
+      if (!p) return
+      if (!dragRef.current) {
+        if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < 4) return
+        dragRef.current = p.drag
+        setDragState(p.drag)
+      }
+      setDrop(hit(e.clientX, e.clientY, dragRef.current))
+    }
+    const up = (e: globalThis.PointerEvent) => {
+      const d = dragRef.current
+      if (d) {
+        const at = hit(e.clientX, e.clientY, d)
+        if (at?.zone === 'root') send({ type: 'moveNode', id: d.id, from: d.from, to: null })
+        else if (at) targets.current.get(at.path)?.drop(at.zone, d)
+        clickBlocked.current = true
+        setTimeout(() => (clickBlocked.current = false), 0)
+      }
+      endDrag()
+    }
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && pending.current) endDrag()
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', endDrag)
+    window.addEventListener('keydown', key)
+    return () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', endDrag)
+      window.removeEventListener('keydown', key)
+    }
+  }, [])
+  const dnd: Dnd = {
+    drag,
+    drop,
+    begin: (e, d) => {
+      pending.current = { drag: d, x: e.clientX, y: e.clientY }
+    },
+    register,
+    clickBlocked: () => clickBlocked.current,
+  }
 
   const [menu, setMenu] = useState<RowMenu | null>(null)
   const [modeMenu, setModeMenu] = useState<ModeMenu | null>(null)
@@ -143,17 +200,7 @@ export function SceneTree(props: {
       )}
       {drag?.from && !drag.stuck && (
         <div
-          onDragOver={(e) => {
-            e.preventDefault()
-            e.dataTransfer.dropEffect = 'move'
-            if (drop?.zone !== 'root') setDrop({ path: '', zone: 'root' })
-          }}
-          onDragLeave={() => setDrop(null)}
-          onDrop={(e) => {
-            e.preventDefault()
-            send({ type: 'moveNode', id: drag.id, from: drag.from, to: null })
-            endDrag()
-          }}
+          data-drop-path=""
           className={cn(
             'type-small sticky bottom-0 mx-2 mb-2 grid h-9 place-items-center rounded-sm border border-dashed bg-background text-muted-foreground',
             drop?.zone === 'root' && 'border-primary bg-accent/50 text-foreground',
@@ -249,13 +296,13 @@ export function SceneTree(props: {
 
 type Drag = { id: Id; from: Id | null; index: number; inside: Set<Id>; stuck: boolean }
 type Drop = { path: string; zone: 'before' | 'after' | 'into' | 'root' }
+type Target = { zone: (y: number, drag: Drag) => Drop['zone'] | null; drop: (zone: Drop['zone'], drag: Drag) => void }
 type Dnd = {
   drag: Drag | null
-  current: () => Drag | null
   drop: Drop | null
-  setDrag: (d: Drag | null) => void
-  setDrop: (d: Drop | null) => void
-  endDrag: () => void
+  begin: (e: PointerEvent, drag: Drag) => void
+  register: (path: string, target: Target | null) => void
+  clickBlocked: () => boolean
 }
 
 const isCombine = (n: SceneNode | null) => !n || n.op === 'group'
@@ -293,14 +340,13 @@ function TreeRow(props: {
   const renamingHere = useHost((s) => s.renaming?.id === node.id && (s.renaming.place === null || s.renaming.place === props.path))
 
   const onClick = (e: MouseEvent) => {
+    if (dnd.clickBlocked()) return
     const mode: SelectMode = e.ctrlKey || e.metaKey ? 'toggle' : e.shiftKey ? 'add' : 'replace'
     props.onSelect([node.id], mode)
   }
 
-  const zoneAt = (e: DragEvent<HTMLDivElement>, drag: Drag): Drop['zone'] | null => {
+  const zoneAt = (y: number, drag: Drag): Drop['zone'] | null => {
     if (drag.stuck) return null
-    const r = e.currentTarget.getBoundingClientRect()
-    const y = (e.clientY - r.top) / r.height
     const canInto = node.kind === 'operation' && isCombine(node) && !node.missing && !drag.inside.has(node.id) &&
       drag.from !== node.id && placeable(node)
     const canBeside = isCombine(parent) && !(parent && drag.inside.has(parent.id)) && node.id !== drag.id && placeable(parent)
@@ -326,6 +372,11 @@ function TreeRow(props: {
   }
 
   const dropZone = dnd.drop?.path === props.path ? dnd.drop.zone : null
+  useEffect(() => {
+    dnd.register(props.path, { zone: zoneAt, drop: onDrop })
+  })
+  const { register } = dnd
+  useEffect(() => () => register(props.path, null), [register, props.path])
 
   const expandTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cancelExpand = () => {
@@ -344,37 +395,10 @@ function TreeRow(props: {
   return (
     <li role="treeitem" aria-selected={selected} aria-expanded={hasChildren ? open : undefined}>
       <div
-        draggable={!node.missing && !renamingHere}
-        onDragStart={(e) => {
-          if ((e.target as HTMLElement).closest('input')) return e.preventDefault()
-          e.stopPropagation()
-          e.dataTransfer.effectAllowed = 'move'
-          e.dataTransfer.setData('text/plain', node.id)
-          dnd.setDrag({ id: node.id, from: parent?.id ?? null, index, inside: subtreeIds(node), stuck: !isCombine(parent) || parent?.placement === 'mixed' })
-        }}
-        onDragEnd={dnd.endDrag}
-        onDragOver={(e) => {
-          const current = dnd.current()
-          const zone = current && zoneAt(e, current)
-          if (!zone) {
-            if (dropZone) dnd.setDrop(null)
-            return
-          }
-          e.preventDefault()
-          e.stopPropagation()
-          e.dataTransfer.dropEffect = 'move'
-          if (dropZone !== zone) dnd.setDrop({ path: props.path, zone })
-        }}
-        onDragLeave={(e) => {
-          if (dropZone && !e.currentTarget.contains(e.relatedTarget as Node | null)) dnd.setDrop(null)
-        }}
-        onDrop={(e) => {
-          e.preventDefault()
-          e.stopPropagation()
-          const current = dnd.current()
-          const zone = current && zoneAt(e, current)
-          if (current && zone) onDrop(zone, current)
-          dnd.endDrag()
+        data-drop-path={props.path}
+        onPointerDown={(e) => {
+          if (e.button !== 0 || node.missing || renamingHere || (e.target as HTMLElement).closest('input, button')) return
+          dnd.begin(e, { id: node.id, from: parent?.id ?? null, index, inside: subtreeIds(node), stuck: !isCombine(parent) || parent?.placement === 'mixed' })
         }}
         onClick={onClick}
         onContextMenu={(e) => {
