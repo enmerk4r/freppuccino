@@ -1022,22 +1022,52 @@ public sealed class UiController : IDisposable
             return;
         }
         var placed = Placements(tree, from);
-        if (placed.Count != 1 || Placements(tree, to) is not [var there] || !Selection.FrepInstances.Same(placed[0], there))
+        if (placed.Count != 1 || Placements(tree, to) is not [var there])
         {
-            web.Send(new NoticeMessage("warning", "Can't move it there: the new parent is placed differently, so it would shift in the model."));
+            web.Send(new NoticeMessage("warning", "Can't move it there: a parent is reached with different placements, so it would shift in the model."));
             return;
+        }
+        Transform? relative = null;
+        if (!Selection.FrepInstances.Same(placed[0], there))
+        {
+            bool shared = tree.Nodes.Count(n => n.Operands.Contains(item)) > (from == null ? 0 : 1);
+            if (shared || !there.TryGetInverse(out var inverse) || !Scene.Placement.IsUsable(inverse * placed[0]))
+            {
+                web.Send(new NoticeMessage("warning", "Can't move it there: the new parent is placed differently, so it would shift in the model."));
+                return;
+            }
+            relative = inverse * placed[0];
         }
         FrepTree next;
         try
         {
             next = from is { } source ? tree.MoveOut(item, source, to, request.Index) : tree.Move(item, null, to, request.Index);
+            if (relative is { } r && item.IsNode && next.Find(item.NodeId) is { } moved) next = next.WithM(item.NodeId, r * moved.M);
         }
         catch (ArgumentException ex)
         {
             web.Send(new NoticeMessage("warning", ex.Message));
             return;
         }
-        if (!ReferenceEquals(next, tree)) FrepTrees.Set(doc, next, "Move in tree");
+        ObjectAttributes? attributes = null;
+        if (relative is { } rel && !item.IsNode)
+        {
+            if (doc.Objects.FindId(item.ObjectId) is not { IsDeleted: false } obj) return;
+            attributes = obj.Attributes.Duplicate();
+            if (!SdfTransforms.TryApply(attributes, rel, out var reason))
+            {
+                web.Send(new NoticeMessage("warning", $"Can't move it there: {reason}."));
+                return;
+            }
+        }
+        if (ReferenceEquals(next, tree)) return;
+        uint record = doc.UndoRecordingIsActive ? 0 : doc.BeginUndoRecord("Move in tree");
+        try
+        {
+            if (attributes != null) doc.Objects.ModifyAttributes(item.ObjectId, attributes, true);
+            FrepTrees.Set(doc, next, "Move in tree");
+        }
+        finally { if (record != 0) doc.EndUndoRecord(record); }
         doc.Views.Redraw();
     }
 

@@ -128,7 +128,7 @@ export function SceneTree(props: {
           ))}
         </div>
       )}
-      {drag?.from && !drag.stuck && !drag.placement && (
+      {drag?.from && !drag.stuck && (
         <div
           onDragOver={(e) => {
             e.preventDefault()
@@ -234,7 +234,7 @@ export function SceneTree(props: {
   )
 }
 
-type Drag = { id: Id; from: Id | null; placement?: string; index: number; inside: Set<Id>; stuck: boolean }
+type Drag = { id: Id; from: Id | null; index: number; inside: Set<Id>; stuck: boolean }
 type Drop = { path: string; zone: 'before' | 'after' | 'into' | 'root' }
 type Dnd = {
   drag: Drag | null
@@ -245,7 +245,7 @@ type Dnd = {
 }
 
 const isCombine = (n: SceneNode | null) => !n || n.op === 'group'
-const placedLike = (drag: Drag, target: SceneNode | null) => (target?.placement ?? undefined) === drag.placement
+const placeable = (target: SceneNode | null) => target?.placement !== 'mixed'
 
 function subtreeIds(node: SceneNode, into = new Set<Id>()): Set<Id> {
   into.add(node.id)
@@ -288,8 +288,8 @@ function TreeRow(props: {
     const r = e.currentTarget.getBoundingClientRect()
     const y = (e.clientY - r.top) / r.height
     const canInto = node.kind === 'operation' && isCombine(node) && !node.missing && !drag.inside.has(node.id) &&
-      drag.from !== node.id && placedLike(drag, node)
-    const canBeside = isCombine(parent) && !(parent && drag.inside.has(parent.id)) && node.id !== drag.id && placedLike(drag, parent)
+      drag.from !== node.id && placeable(node)
+    const canBeside = isCombine(parent) && !(parent && drag.inside.has(parent.id)) && node.id !== drag.id && placeable(parent)
     if (canInto && (!canBeside || (y > 0.25 && y < 0.75))) return 'into'
     if (!canBeside) return null
     return y < 0.5 ? 'before' : 'after'
@@ -336,7 +336,7 @@ function TreeRow(props: {
           e.stopPropagation()
           e.dataTransfer.effectAllowed = 'move'
           e.dataTransfer.setData('text/plain', node.id)
-          dnd.setDrag({ id: node.id, from: parent?.id ?? null, placement: parent?.placement, index, inside: subtreeIds(node), stuck: !isCombine(parent) || parent?.placement === 'mixed' })
+          dnd.setDrag({ id: node.id, from: parent?.id ?? null, index, inside: subtreeIds(node), stuck: !isCombine(parent) || parent?.placement === 'mixed' })
         }}
         onDragEnd={dnd.endDrag}
         onDragOver={(e) => {
