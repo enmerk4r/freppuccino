@@ -27,7 +27,7 @@ public static class FrepDuplicate
     static readonly List<Guid> pasted = [];
     static readonly List<(uint Doc, string Fingerprint, Guid Source, int Parent, FrepMode Mode)> leafCopies = [];
     static readonly List<(uint Doc, FrepOperand Operand)> reselect = [];
-    sealed record NodeCopy(uint Doc, int Node, int? Parent, FrepMode Mode, List<(string Fingerprint, Guid Source)> Waiting, Dictionary<Guid, Guid> Copies);
+    sealed record NodeCopy(uint Doc, int Node, int? Parent, FrepMode Mode, List<(string Fingerprint, Guid Source)> Waiting, Dictionary<Guid, Guid> Copies, Dictionary<Guid, Guid> Refs);
     static readonly List<NodeCopy> nodeCopies = [];
 
     public static void Install()
@@ -122,7 +122,7 @@ public static class FrepDuplicate
             nodeCopies.Remove(pending);
             var tree = FrepTrees.Get(doc);
             if (tree.Find(pending.Node) == null) return true;
-            var (next, id) = tree.CloneFrom(tree, pending.Node, g => pending.Copies.GetValueOrDefault(g, g), r => r, l => l + " copy");
+            var (next, id) = tree.CloneFrom(tree, pending.Node, g => pending.Copies.GetValueOrDefault(g, g), r => pending.Refs.GetValueOrDefault(r, r), l => l + " copy");
             if (pending.Parent is { } parent && next.Find(parent) is { } p)
             {
                 int at = p.Operands.IndexOf(FrepOperand.Node(pending.Node));
@@ -167,9 +167,11 @@ public static class FrepDuplicate
             if (roots.Contains(n) || tree.Find(n) == null || selectedNodes.Any(m => m != n && tree.IsDescendant(n, m))) continue;
             var leaves = new HashSet<Guid>();
             var inside = new HashSet<int>();
+            var refs = new HashSet<Guid>();
             void Walk(int id)
             {
                 if (!inside.Add(id) || tree.Find(id) is not { } m) return;
+                if (m.Ref != Guid.Empty) refs.Add(m.Ref);
                 foreach (var o in m.Operands)
                     if (o.IsNode) Walk(o.NodeId);
                     else leaves.Add(o.ObjectId);
@@ -178,8 +180,16 @@ public static class FrepDuplicate
             if (leaves.Count == 0 || !leaves.All(moving.ContainsKey) || claimed.Overlaps(inside)) continue;
             claimed.UnionWith(inside);
             var parent = tree.Nodes.FirstOrDefault(p => p.Operands.Contains(FrepOperand.Node(n)));
+            var refCopies = new Dictionary<Guid, Guid>();
+            foreach (var r in refs)
+            {
+                if (doc.Objects.FindId(r) is not { IsDeleted: false } ro) continue;
+                var geometry = Placement.Mapped(ro.Geometry, x) ?? ro.Geometry.Duplicate();
+                var made = doc.Objects.Add(geometry, ro.Attributes.Duplicate());
+                if (made != Guid.Empty) refCopies[r] = made;
+            }
             nodeCopies.Add(new NodeCopy(doc.RuntimeSerialNumber, n, parent?.Id, parent?.ModeOf(FrepOperand.Node(n)) ?? FrepMode.Add,
-                [.. leaves.Select(l => (SdfTransformWatcher.Fingerprint(moving[l].Attributes), l))], []));
+                [.. leaves.Select(l => (SdfTransformWatcher.Fingerprint(moving[l].Attributes), l))], [], refCopies));
             foreach (var l in leaves) covered.Add(l);
         }
         foreach (var o in objects)
