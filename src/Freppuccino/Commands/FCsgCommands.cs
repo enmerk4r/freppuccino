@@ -32,8 +32,8 @@ public class FDifferenceCommand : FCsgCommand
     protected override FrepOp Op => FrepOp.Difference;
 }
 
-/// Creates a CSG node. Operands: SDF objects (pick) or existing nodes (type "N3", or click it in the Freppuccino panel).
-/// Union/Intersect also take preselection: selected objects + nodes selected in the panel.
+/// Creates a CSG node. Operands: F-rep roots clicked in a view or the Freppuccino panel, or existing nodes typed by name ("N3").
+/// Union/Intersect also take preselection: selected F-reps + nodes selected in the panel.
 public abstract class FCsgCommand : FrepNodeCommand
 {
     protected abstract FrepOp Op { get; }
@@ -43,26 +43,22 @@ public abstract class FCsgCommand : FrepNodeCommand
     {
         var k = new OptionDouble(lastK, 0, double.MaxValue);
         var operands = new List<FrepOperand>();
-        Result rc;
-        BeginPicking();
-        try
+        if (Op != FrepOp.Difference)
         {
-            if (Op == FrepOp.Difference)
-            {
-                rc = Pick(doc, "Base object or node", false, false, go => go.AddOptionDouble("Blend", ref k), operands, rootOperands: true);
-                if (rc == Result.Success)
-                    rc = Pick(doc, "Objects or nodes to subtract", true, false, go => go.AddOptionDouble("Blend", ref k), operands, rootOperands: true);
-            }
-            else
-            {
-                operands.AddRange(UiController.TakeSelectedNodes(doc).Select(FrepOperand.Node));
-                rc = operands.Count >= 2 && doc.Objects.GetSelectedObjects(false, false).All(o => !IsSdf(o))
-                    ? Result.Success
-                    : Pick(doc, "Objects or nodes to " + (Op == FrepOp.Union ? "union" : "intersect"), true, true,
-                        go => go.AddOptionDouble("Blend", ref k), operands, rootOperands: true);
-            }
+            var nodes = UiController.SelectedNodes(doc).Select(FrepOperand.Node).ToList();
+            var preselected = Selection.FrepSelection.Roots(doc)
+                .Concat(nodes.Count > 0 ? nodes : Selection.FrepSelection.Leaves(doc).Select(l => l.Root));
+            foreach (var o in preselected)
+                if (!operands.Contains(o)) operands.Add(o);
+            UiController.TakeSelectedNodes(doc);
         }
-        finally { EndPicking(); }
+        var rc = Result.Success;
+        if (Op == FrepOp.Difference || operands.Count < 2)
+        {
+            BeginPicking();
+            try { rc = FrepOperandPick.Run(doc, EnglishName, Op == FrepOp.Union ? "union" : "intersect", Op == FrepOp.Difference, k, operands); }
+            finally { EndPicking(); }
+        }
         if (rc != Result.Success) return rc;
 
         if (operands.Count < 2)
@@ -88,13 +84,10 @@ public abstract class FrepNodeCommand : Command
     protected static void BeginPicking() => Picking = true;
     protected static void EndPicking() => Picking = false;
 
-    internal static FrepOperand RootOperand(RhinoDoc doc, Guid id) =>
-        Selection.FrepSelection.InstanceOf(doc, id)?.Root ?? FrepOperand.Object(id);
-
     protected static bool IsSdf(RhinoObject? o) => o != null && SdfUserText.ReadType(o.Attributes) != null;
 
     /// Appends picks to <paramref name="into"/> (deduped). Node names may be typed/clicked repeatedly; picking objects or Enter ends.
-    protected static Result Pick(RhinoDoc doc, string prompt, bool many, bool preselect, Action<GetObject> options, List<FrepOperand> into, bool rootOperands = false)
+    protected static Result Pick(RhinoDoc doc, string prompt, bool many, bool preselect, Action<GetObject> options, List<FrepOperand> into)
     {
         var tree = FrepTrees.Get(doc);
         var go = new GetObject();
@@ -132,11 +125,7 @@ public abstract class FrepNodeCommand : Command
                     if (!many) return Result.Success;
                     continue;
                 case GetResult.Object:
-                    for (int i = 0; i < go.ObjectCount; i++)
-                    {
-                        var objectId = go.Object(i).ObjectId;
-                        Add(rootOperands ? RootOperand(doc, objectId) : FrepOperand.Object(objectId));
-                    }
+                    for (int i = 0; i < go.ObjectCount; i++) Add(FrepOperand.Object(go.Object(i).ObjectId));
                     return Result.Success;
                 case GetResult.Nothing:
                     return Result.Success;

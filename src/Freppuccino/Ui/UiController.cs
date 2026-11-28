@@ -617,7 +617,12 @@ public sealed class UiController : IDisposable
         var tree = FrepTrees.Get(doc);
         var nodeIds = Nodes(tree, request.Ids).ToList();
 
-        // While FUnion/FIntersect/FDifference wait for operands, a node click feeds the command (like typing "N3").
+        // While FUnion/FIntersect/FDifference wait for operands, a row click feeds the command (like a click in a view).
+        if (FrepOperandPick.Active is { } pick)
+        {
+            pick.PostPanel(request.Ids);
+            return;
+        }
         if (FrepNodeCommand.Picking)
         {
             foreach (var n in nodeIds) RhinoApp.SendKeystrokes(FrepTree.NodeName(n), true);

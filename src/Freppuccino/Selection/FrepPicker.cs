@@ -27,17 +27,20 @@ public sealed partial class FrepPicker : MouseCallback
 {
     static FrepPicker? instance;
     static int sessions;
+    static Action<RhinoDoc, FrepOperand>? sessionPick;
 
     public static void Install() => instance ??= new FrepPicker { Enabled = true };
 
     /// While a session is open the picker also acts during a running command (FrepMesh's pick-blends prompt).
-    public static IDisposable BeginSession()
+    public static IDisposable BeginSession(Action<RhinoDoc, FrepOperand>? pick = null)
     {
         sessions++;
-        return new Session();
+        var session = new Session(sessionPick);
+        sessionPick = pick;
+        return session;
     }
 
-    sealed class Session : IDisposable
+    sealed class Session(Action<RhinoDoc, FrepOperand>? previous) : IDisposable
     {
         bool done;
         public void Dispose()
@@ -45,6 +48,7 @@ public sealed partial class FrepPicker : MouseCallback
             if (done) return;
             done = true;
             sessions--;
+            sessionPick = previous;
         }
     }
 
@@ -118,12 +122,13 @@ public sealed partial class FrepPicker : MouseCallback
         var hit = PickOutline(doc, vp, client, rootsToo: true, out _, out _)?.Root ?? PickRoot(doc, vp, client);
         if (hit == null && !RhinoUnder(view, e.ViewportPoint))
         {
-            var inst = PickInstance(doc, vp, client, out var ambiguous);
-            if (inst != null) hit = inst.Root;
-            else if (ambiguous)
+            var roots = PickInstanceTies(doc, vp, client).Select(i => i.Root).Distinct().ToList();
+            if (roots.Count == 1) hit = roots[0];
+            else if (roots.Count > 1)
             {
                 e.Cancel = true;
-                pending = new Pending(doc, [], PickMode.Root, Ambiguous: true);
+                var depth = 0.0;
+                pending = new Pending(doc, [.. roots.Select(r => RootCandidate(doc, r, depth++))], PickMode.Root, SessionMenu: true, At: view.ClientToScreen(e.ViewportPoint));
                 return;
             }
         }
@@ -132,7 +137,7 @@ public sealed partial class FrepPicker : MouseCallback
         pending = new Pending(doc, [], PickMode.Root, Session: root);
     }
 
-    sealed record Pending(RhinoDoc Doc, List<Candidate> Choices, PickMode Mode, bool Ambiguous = false, FrepOperand? Session = null, System.Drawing.Point At = default);
+    sealed record Pending(RhinoDoc Doc, List<Candidate> Choices, PickMode Mode, bool Ambiguous = false, FrepOperand? Session = null, System.Drawing.Point At = default, bool SessionMenu = false);
     Pending? pending;
     Band? band;
 
@@ -211,10 +216,15 @@ public sealed partial class FrepPicker : MouseCallback
         }
         if (p.Session is { } r)
         {
-            // In a selection session clicks accumulate (a second click on a chosen blend unchooses it).
-            if (FrepSelection.Roots(p.Doc).Contains(r)) FrepSelection.DeselectRoot(p.Doc, r);
-            else FrepSelection.SelectRoot(p.Doc, r, add: true);
-            Picked?.Invoke(p.Doc);
+            SessionPick(p.Doc, r);
+            return;
+        }
+        if (p.SessionMenu)
+        {
+            Ui.PickMenuForm.Show(p.Doc, p.At, p.Choices, c =>
+            {
+                if (c.Root is { } chosen) SessionPick(p.Doc, chosen);
+            });
             return;
         }
         if (p.Choices.Count == 1)
@@ -228,6 +238,15 @@ public sealed partial class FrepPicker : MouseCallback
             Apply(p.Doc, c, p.Mode);
             Picked?.Invoke(p.Doc);
         });
+    }
+
+    // In a selection session clicks accumulate (a second click on a chosen blend unchooses it).
+    static void SessionPick(RhinoDoc doc, FrepOperand root)
+    {
+        if (sessionPick is { } pick) pick(doc, root);
+        else if (FrepSelection.Roots(doc).Contains(root)) FrepSelection.DeselectRoot(doc, root);
+        else FrepSelection.SelectRoot(doc, root, add: true);
+        Picked?.Invoke(doc);
     }
 
     // Per scene snapshot: one single-primitive field per control instance (its canonical leaf under T × P).
