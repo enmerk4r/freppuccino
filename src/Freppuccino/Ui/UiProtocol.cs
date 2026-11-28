@@ -214,6 +214,8 @@ public sealed record MakeBaseRequest(string Parent, string Child);
 
 public sealed record DuplicateRequest(string Id, string? Parent = null);
 
+public sealed record ClipboardRequest(string Action);
+
 public sealed record ModeRow(string Parent, string Child, string Mode);
 
 public sealed record SetDisplayRequest(string? Cutters = null, string? OtherShapes = null, string? Geometry = null, string? HiddenLines = null);

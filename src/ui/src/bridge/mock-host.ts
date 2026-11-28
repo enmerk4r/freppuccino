@@ -248,6 +248,8 @@ export function createMockHost(): Transport {
         emit({ type: 'scene', scene })
         break
       }
+      case 'clipboard':
+        break
       case 'rename':
         scene = map(scene, (x) => (x.id === m.id ? { ...x, name: m.name || undefined } : x))
         emit({ type: 'scene', scene })

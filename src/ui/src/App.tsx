@@ -50,6 +50,21 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return
+      const action = ({ c: 'copy', x: 'cut', v: 'paste' } as const)[e.key.toLowerCase() as 'c' | 'x' | 'v']
+      if (!action) return
+      const target = e.target as HTMLElement | null
+      if (target?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]') || target?.isContentEditable) return
+      if (action !== 'paste' && window.getSelection()?.toString()) return
+      e.preventDefault()
+      send({ type: 'clipboard', action })
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
   const inspectorRef = useRef<HTMLDivElement>(null)
   const [inspectorHeight, setInspectorHeight] = useState<number | null>(() => {
     const saved = Number(localStorage.getItem(INSPECTOR_HEIGHT_KEY))

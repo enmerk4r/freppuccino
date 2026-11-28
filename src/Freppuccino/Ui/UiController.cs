@@ -601,6 +601,9 @@ public sealed class UiController : IDisposable
                 case "duplicate":
                     Duplicate(doc, Parse<DuplicateRequest>(message));
                     break;
+                case "clipboard":
+                    Clipboard(Parse<ClipboardRequest>(message));
+                    break;
                 case "setModes":
                     SetModes(doc, Parse<SetModesRequest>(message));
                     break;
@@ -1287,6 +1290,14 @@ public sealed class UiController : IDisposable
         // Fails (returns false) if another command is already running.
         if (!RhinoApp.RunScript("_" + request.Command, false))
             web.Send(new NoticeMessage("warning", $"Couldn't start {request.Command}; finish the current command first."));
+    }
+
+    void Clipboard(ClipboardRequest request)
+    {
+        var command = request.Action switch { "copy" => "CopyToClipboard", "cut" => "Cut", "paste" => "Paste", _ => null };
+        if (command == null) throw new JsonException($"unknown clipboard action '{request.Action}'");
+        if (!RhinoApp.RunScript("_" + command, false))
+            web.Send(new NoticeMessage("warning", $"Couldn't run {command}; finish the current command first."));
     }
 
     void ShowFrepMode(RhinoDoc doc)
