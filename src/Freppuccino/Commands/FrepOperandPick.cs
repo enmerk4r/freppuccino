@@ -71,7 +71,11 @@ public sealed class FrepOperandPick
         var tree = FrepTrees.Get(doc);
         foreach (var key in keys)
         {
-            if (FrepTree.TryParseName(key, out var n) && tree.Find(n) != null) Post(FrepOperand.Node(n));
+            if (FrepTree.TryParseName(key, out var n) && tree.Find(n) != null)
+            {
+                if (NodeOperand(n, toRoot: true) is { } node) Post(node);
+                else RhinoApp.WriteLine($"{command}: {Label(FrepOperand.Node(n))} is hidden or inside a hidden group; show it to use it.");
+            }
             else if (Guid.TryParse(key, out var id))
             {
                 if (ObjectOperand(id) is { } o) Post(o);
@@ -85,6 +89,16 @@ public sealed class FrepOperandPick
         if (FrepSelection.InstanceOf(doc, id) is { } inst) return inst.Root;
         var o = FrepOperand.Object(id);
         return FrepTrees.Get(doc).IsReferenced(o) ? null : o;
+    }
+
+    FrepOperand? NodeOperand(int n, bool toRoot)
+    {
+        var o = FrepOperand.Node(n);
+        var (roots, instances) = FrepSelection.Structure(doc);
+        if (roots.Contains(o)) return o;
+        var reached = instances.Where(i => i.Path.Contains(n)).Select(i => i.Root).Distinct().ToList();
+        if (reached.Count == 0) return null;
+        return toRoot && reached.Count == 1 ? reached[0] : o;
     }
 
     Result Loop(OptionDouble k)
@@ -112,8 +126,9 @@ public sealed class FrepOperandPick
                     continue;
                 case GetResult.String:
                     var text = go.StringResult();
-                    if (FrepTree.TryParseName(text, out var n) && FrepTrees.Get(doc).Find(n) != null) Toggle(FrepOperand.Node(n));
-                    else RhinoApp.WriteLine($"No node \"{text}\".");
+                    if (!FrepTree.TryParseName(text, out var n) || FrepTrees.Get(doc).Find(n) == null) RhinoApp.WriteLine($"No node \"{text}\".");
+                    else if (NodeOperand(n, toRoot: false) is { } typed) Toggle(typed);
+                    else RhinoApp.WriteLine($"{command}: {text} is hidden or inside a hidden group; show it to use it.");
                     continue;
                 case GetResult.Option:
                     continue;
