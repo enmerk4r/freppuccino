@@ -328,12 +328,27 @@ public static class FrepDuplicate
         FrepSelection.Clear(doc);
         doc.Objects.UnselectAll();
         var roots = FrepSelection.Structure(doc).Roots;
+        var tree = FrepTrees.Get(doc);
+        using var scope = FrepSelection.Explicit();
         foreach (var o in operands)
         {
             if (roots.Contains(o)) FrepSelection.SelectRoot(doc, o, add: true);
-            else if (o.IsNode) Ui.UiController.SetSelectedNodes(doc, Ui.UiController.SelectedNodes(doc).Append(o.NodeId));
+            else if (o.IsNode)
+            {
+                Ui.UiController.SetSelectedNodes(doc, Ui.UiController.SelectedNodes(doc).Append(o.NodeId));
+                var seen = new HashSet<int>();
+                void Leaves(int id)
+                {
+                    if (!seen.Add(id) || tree.Find(id) is not { } n) return;
+                    foreach (var c in n.Operands)
+                        if (c.IsNode) Leaves(c.NodeId);
+                        else doc.Objects.Select(c.ObjectId, true, true);
+                }
+                Leaves(o.NodeId);
+            }
             else doc.Objects.Select(o.ObjectId, true, true);
         }
+        FrepSelection.RefreshGumball();
         doc.Views.Redraw();
     }
 
