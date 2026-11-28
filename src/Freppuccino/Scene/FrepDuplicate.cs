@@ -27,6 +27,8 @@ public static class FrepDuplicate
     static readonly List<Guid> pasted = [];
     static readonly List<(uint Doc, string Fingerprint, Guid Source, int Parent, FrepMode Mode)> leafCopies = [];
     static readonly List<(uint Doc, FrepOperand Operand)> reselect = [];
+    sealed record NodeCopy(uint Doc, int Node, int? Parent, FrepMode Mode, List<(string Fingerprint, Guid Source)> Waiting, Dictionary<Guid, Guid> Copies);
+    static readonly List<NodeCopy> nodeCopies = [];
 
     public static void Install()
     {
@@ -56,6 +58,7 @@ public static class FrepDuplicate
     static void OnEndCommand(object? sender, CommandEventArgs e)
     {
         leafCopies.Clear();
+        nodeCopies.Clear();
         if (e.Document is not { } doc) return;
         if (IsCopy(e.CommandEnglishName))
         {
@@ -92,8 +95,9 @@ public static class FrepDuplicate
     {
         if (e.TheObject is not { } obj || obj.Document is not { } doc) return;
         if (pasting) pasted.Add(obj.Id);
-        if (leafCopies.Count == 0 || doc.UndoActive || doc.RedoActive || SdfUserText.ReadType(obj.Attributes) == null) return;
+        if ((leafCopies.Count == 0 && nodeCopies.Count == 0) || doc.UndoActive || doc.RedoActive || SdfUserText.ReadType(obj.Attributes) == null) return;
         var fingerprint = SdfTransformWatcher.Fingerprint(obj.Attributes);
+        if (AdoptNodeCopy(doc, obj.Id, fingerprint)) return;
         int i = leafCopies.FindIndex(c => c.Doc == doc.RuntimeSerialNumber && c.Fingerprint == fingerprint && c.Source != obj.Id);
         if (i < 0) return;
         var (_, _, source, parent, mode) = leafCopies[i];
@@ -105,9 +109,37 @@ public static class FrepDuplicate
         catch (ArgumentException ex) { RhinoApp.WriteLine($"Freppuccino: the copy stays at the top level: {ex.Message}"); }
     }
 
+    static bool AdoptNodeCopy(RhinoDoc doc, Guid copy, string fingerprint)
+    {
+        foreach (var pending in nodeCopies)
+        {
+            if (pending.Doc != doc.RuntimeSerialNumber) continue;
+            int i = pending.Waiting.FindIndex(w => w.Fingerprint == fingerprint && w.Source != copy);
+            if (i < 0) continue;
+            pending.Copies[pending.Waiting[i].Source] = copy;
+            pending.Waiting.RemoveAt(i);
+            if (pending.Waiting.Count > 0) return true;
+            nodeCopies.Remove(pending);
+            var tree = FrepTrees.Get(doc);
+            if (tree.Find(pending.Node) == null) return true;
+            var (next, id) = tree.CloneFrom(tree, pending.Node, g => pending.Copies.GetValueOrDefault(g, g), r => r, l => l + " copy");
+            if (pending.Parent is { } parent && next.Find(parent) is { } p)
+            {
+                int at = p.Operands.IndexOf(FrepOperand.Node(pending.Node));
+                try { next = next.AddOperand(parent, FrepOperand.Node(id), at < 0 ? null : at + 1, pending.Mode); }
+                catch (ArgumentException ex) { RhinoApp.WriteLine($"Freppuccino: the copy stays at the top level: {ex.Message}"); }
+            }
+            FrepTrees.Set(doc, next, "Copy group");
+            reselect.Add((doc.RuntimeSerialNumber, FrepOperand.Node(id)));
+            return true;
+        }
+        return false;
+    }
+
     static void OnIdle(object? sender, EventArgs e)
     {
         leafCopies.Clear();
+        nodeCopies.Clear();
         if (reselect.Count == 0 || Command.InCommand()) return;
         var items = reselect.ToList();
         reselect.Clear();
@@ -127,6 +159,29 @@ public static class FrepDuplicate
         }
         var covered = roots.Count == 0 ? [] : FrepSelection.Structure(doc).Instances
             .Where(i => i.Root.IsNode && roots.Contains(i.Root.NodeId)).Select(i => i.Object).ToHashSet();
+        var moving = objects.Where(o => SdfUserText.ReadType(o.Attributes) != null && !covered.Contains(o.Id)).ToDictionary(o => o.Id);
+        var claimed = new HashSet<int>();
+        var selectedNodes = Ui.UiController.SelectedNodes(doc);
+        foreach (var n in selectedNodes)
+        {
+            if (roots.Contains(n) || tree.Find(n) == null || selectedNodes.Any(m => m != n && tree.IsDescendant(n, m))) continue;
+            var leaves = new HashSet<Guid>();
+            var inside = new HashSet<int>();
+            void Walk(int id)
+            {
+                if (!inside.Add(id) || tree.Find(id) is not { } m) return;
+                foreach (var o in m.Operands)
+                    if (o.IsNode) Walk(o.NodeId);
+                    else leaves.Add(o.ObjectId);
+            }
+            Walk(n);
+            if (leaves.Count == 0 || !leaves.All(moving.ContainsKey) || claimed.Overlaps(inside)) continue;
+            claimed.UnionWith(inside);
+            var parent = tree.Nodes.FirstOrDefault(p => p.Operands.Contains(FrepOperand.Node(n)));
+            nodeCopies.Add(new NodeCopy(doc.RuntimeSerialNumber, n, parent?.Id, parent?.ModeOf(FrepOperand.Node(n)) ?? FrepMode.Add,
+                [.. leaves.Select(l => (SdfTransformWatcher.Fingerprint(moving[l].Attributes), l))], []));
+            foreach (var l in leaves) covered.Add(l);
+        }
         foreach (var o in objects)
         {
             if (SdfUserText.ReadType(o.Attributes) == null || covered.Contains(o.Id)) continue;
@@ -139,11 +194,31 @@ public static class FrepDuplicate
     {
         var tree = FrepTrees.Get(doc);
         var roots = FrepSelection.Roots(doc);
+        var nodes = Ui.UiController.SelectedNodes(doc).Select(FrepOperand.Node).Where(n => !roots.Contains(n) && tree.Find(n.NodeId) != null).ToList();
+        var coveredNodes = new HashSet<int>();
+        var coveredObjects = new HashSet<Guid>();
+        void Cover(int id)
+        {
+            if (tree.Find(id) is not { } n) return;
+            foreach (var o in n.Operands)
+                if (!o.IsNode) coveredObjects.Add(o.ObjectId);
+                else if (coveredNodes.Add(o.NodeId)) Cover(o.NodeId);
+        }
+        foreach (var r in roots)
+            if (r.IsNode) Cover(r.NodeId);
+            else coveredObjects.Add(r.ObjectId);
+        foreach (var n in nodes) Cover(n.NodeId);
         var items = roots.Select(r => new FrepFragmentItem(r, null, FrepMode.Add)).ToList();
+        foreach (var n in nodes)
+        {
+            if (coveredNodes.Contains(n.NodeId)) continue;
+            var parent = tree.Nodes.FirstOrDefault(p => p.Operands.Contains(n));
+            items.Add(new FrepFragmentItem(n, parent?.Id, parent?.ModeOf(n) ?? FrepMode.Add));
+        }
         var seen = new HashSet<Guid>();
         foreach (var leaf in FrepSelection.Leaves(doc))
         {
-            if (roots.Contains(leaf.Root) || !seen.Add(leaf.Object)) continue;
+            if (roots.Contains(leaf.Root) || coveredObjects.Contains(leaf.Object) || !seen.Add(leaf.Object)) continue;
             int? parent = leaf.Path.Length > 0 ? leaf.Path[^1] : null;
             var mode = parent is { } p && tree.Find(p) is { } n ? n.ModeOf(FrepOperand.Object(leaf.Object)) ?? FrepMode.Add : FrepMode.Add;
             items.Add(new FrepFragmentItem(FrepOperand.Object(leaf.Object), parent, mode));
