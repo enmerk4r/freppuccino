@@ -217,13 +217,16 @@ public sealed class FrepOperandPick
     BoundingBox Bounds(FrepOperand o)
     {
         var box = BoundingBox.Empty;
-        var instances = FrepSelection.Structure(doc).Instances
+        var all = FrepSelection.Structure(doc).Instances;
+        var instances = all
             .Where(i => i.Root == o || (o.IsNode && i.Path.Contains(o.NodeId)) || (!o.IsNode && i.Object == o.ObjectId && i.Path.Length == 0));
         foreach (var i in instances)
         {
             if (doc.Objects.FindId(i.Object)?.Geometry is not { } g) continue;
+            if (all.FirstOrDefault(p => p.Object == i.Object) is not { } primary || !primary.T.TryGetInverse(out var inverse)) continue;
             var b = g.GetBoundingBox(true);
-            if (!i.T.IsIdentity) b.Transform(i.T);
+            var relative = i.T * inverse;
+            if (!relative.IsIdentity) b.Transform(relative);
             box.Union(b);
         }
         if (!box.IsValid && !o.IsNode && doc.Objects.FindId(o.ObjectId)?.Geometry is { } own) box = own.GetBoundingBox(true);

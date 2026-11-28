@@ -240,7 +240,6 @@ public sealed partial class FrepPicker : MouseCallback
         });
     }
 
-    // In a selection session clicks accumulate (a second click on a chosen blend unchooses it).
     static void SessionPick(RhinoDoc doc, FrepOperand root)
     {
         if (sessionPick is { } pick) pick(doc, root);

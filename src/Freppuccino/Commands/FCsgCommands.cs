@@ -32,8 +32,8 @@ public class FDifferenceCommand : FCsgCommand
     protected override FrepOp Op => FrepOp.Difference;
 }
 
-/// Creates a CSG node. Operands: F-rep roots clicked in a view or the Freppuccino panel, or existing nodes typed by name ("N3").
-/// Union/Intersect also take preselection: selected F-reps + nodes selected in the panel.
+/// Creates a CSG node. Operands: SDF objects (pick) or existing nodes (type "N3", or click it in the Freppuccino panel).
+/// Union/Intersect also take preselection: selected objects + nodes selected in the panel.
 public abstract class FCsgCommand : FrepNodeCommand
 {
     protected abstract FrepOp Op { get; }
