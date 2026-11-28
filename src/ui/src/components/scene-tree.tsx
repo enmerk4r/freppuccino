@@ -50,13 +50,26 @@ export function SceneTree(props: {
       return next
     })
 
-  const [drag, setDrag] = useState<Drag | null>(null)
+  const [drag, setDragState] = useState<Drag | null>(null)
   const [drop, setDrop] = useState<Drop | null>(null)
+  const dragRef = useRef<Drag | null>(null)
+  const dragTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const setDrag = (d: Drag | null) => {
+    dragRef.current = d
+    if (dragTimer.current) clearTimeout(dragTimer.current)
+    dragTimer.current = setTimeout(() => {
+      dragTimer.current = null
+      setDragState(d)
+    }, 0)
+  }
   const endDrag = () => {
-    setDrag(null)
+    dragRef.current = null
+    if (dragTimer.current) clearTimeout(dragTimer.current)
+    dragTimer.current = null
+    setDragState(null)
     setDrop(null)
   }
-  const dnd: Dnd = { drag, drop, setDrag, setDrop, endDrag }
+  const dnd: Dnd = { drag, current: () => dragRef.current, drop, setDrag, setDrop, endDrag }
 
   const [menu, setMenu] = useState<RowMenu | null>(null)
   const [modeMenu, setModeMenu] = useState<ModeMenu | null>(null)
@@ -238,6 +251,7 @@ type Drag = { id: Id; from: Id | null; index: number; inside: Set<Id>; stuck: bo
 type Drop = { path: string; zone: 'before' | 'after' | 'into' | 'root' }
 type Dnd = {
   drag: Drag | null
+  current: () => Drag | null
   drop: Drop | null
   setDrag: (d: Drag | null) => void
   setDrop: (d: Drop | null) => void
@@ -340,7 +354,8 @@ function TreeRow(props: {
         }}
         onDragEnd={dnd.endDrag}
         onDragOver={(e) => {
-          const zone = dnd.drag && zoneAt(e, dnd.drag)
+          const current = dnd.current()
+          const zone = current && zoneAt(e, current)
           if (!zone) {
             if (dropZone) dnd.setDrop(null)
             return
@@ -356,8 +371,9 @@ function TreeRow(props: {
         onDrop={(e) => {
           e.preventDefault()
           e.stopPropagation()
-          const zone = dnd.drag && zoneAt(e, dnd.drag)
-          if (dnd.drag && zone) onDrop(zone, dnd.drag)
+          const current = dnd.current()
+          const zone = current && zoneAt(e, current)
+          if (current && zone) onDrop(zone, current)
           dnd.endDrag()
         }}
         onClick={onClick}
