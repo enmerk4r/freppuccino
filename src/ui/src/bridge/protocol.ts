@@ -94,6 +94,7 @@ export type HostMessage =
   | { type: 'selection'; ids: Id[] }
   | { type: 'notice'; level: 'info' | 'warning' | 'error'; text: string }
   | { type: 'compiling'; active: boolean }
+  | { type: 'beginRename'; id: Id }
   /** Reply to an aiTool request (same callId). error is meant for the model. */
   | { type: 'aiToolResult'; callId: string; ok: boolean; result?: unknown; error?: string }
 
@@ -133,6 +134,11 @@ export type UiMessage =
   | { type: 'deleteNodes'; ids: Id[]; deep?: boolean }
   | { type: 'moveNode'; id: Id; from: Id | null; to: Id | null; index?: number }
   | { type: 'setModes'; rows: { parent: Id; child: Id; mode: RowMode }[] }
+  | { type: 'rename'; id: Id; name: string }
+  | { type: 'newGroup'; parent?: Id }
+  | { type: 'makeBase'; parent: Id; child: Id }
+  | { type: 'duplicate'; id: Id; parent?: Id }
+  | { type: 'clipboard'; action: 'copy' | 'cut' | 'paste' }
   | { type: 'setDisplay'; cutters?: ShapeDisplay; otherShapes?: ShapeDisplay; geometry?: GeometryDisplay; hiddenLines?: HiddenLineDisplay }
   | { type: 'tabShown' }
   /** AI agent tool call (src/ui/src/ai/tools.ts → Ai/AiTools.cs); answered by aiToolResult. */

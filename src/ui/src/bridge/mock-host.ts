@@ -248,6 +248,59 @@ export function createMockHost(): Transport {
         emit({ type: 'scene', scene })
         break
       }
+      case 'clipboard':
+        break
+      case 'rename':
+        scene = map(scene, (x) => (x.id === m.id ? { ...x, name: m.name || undefined } : x))
+        emit({ type: 'scene', scene })
+        break
+      case 'newGroup': {
+        const made: SceneNode = { ...opNode('group', 0, []), modes: [] }
+        scene = m.parent
+          ? map(scene, (x) => (x.id === m.parent ? { ...x, children: [...(x.children ?? []), made], modes: [...(x.modes ?? []), 'add'] } : x))
+          : [made, ...scene]
+        selection = [made.id]
+        emit({ type: 'scene', scene })
+        emit({ type: 'selection', ids: selection })
+        emit({ type: 'beginRename', id: made.id })
+        break
+      }
+      case 'makeBase':
+        scene = map(scene, (x) => {
+          if (x.id !== m.parent || !x.children) return x
+          const i = x.children.findIndex((c) => c.id === m.child)
+          if (i < 0) return x
+          const modes = x.modes ?? x.children.map((): RowMode => 'add')
+          const children = [x.children[i], ...x.children.filter((_, j) => j !== i)]
+          return { ...x, children, modes: ['add', ...modes.filter((_, j) => j !== i)] }
+        })
+        emit({ type: 'scene', scene })
+        break
+      case 'duplicate': {
+        const source = flat(scene).find((x) => x.id === m.id)
+        if (!source) break
+        const clone = (x: SceneNode): SceneNode => ({
+          ...x,
+          id: x.kind === 'operation' ? `N${nextNode++}` : id(),
+          children: x.children?.map(clone),
+        })
+        const copy = { ...clone(source), name: source.name ? `${source.name} copy` : undefined }
+        if (m.parent)
+          scene = map(scene, (x) => {
+            if (x.id !== m.parent || !x.children) return x
+            const i = x.children.findIndex((c) => c.id === m.id)
+            const children = [...x.children]
+            const modes = [...(x.modes ?? children.map((): RowMode => 'add'))]
+            children.splice(i + 1, 0, copy)
+            modes.splice(i + 1, 0, modes[i] ?? 'add')
+            return { ...x, children, modes }
+          })
+        else scene = [...scene, copy]
+        selection = [copy.id]
+        emit({ type: 'scene', scene })
+        emit({ type: 'selection', ids: selection })
+        break
+      }
       case 'aiTool': {
         let reply: HostMessage
         try {

@@ -147,6 +147,11 @@ public sealed record NoticeMessage(string Level, string Text) : HostMessage
     public override string Type => "notice";
 }
 
+public sealed record BeginRenameMessage(string Id) : HostMessage
+{
+    public override string Type => "beginRename";
+}
+
 public sealed record CompilingMessage(bool Active) : HostMessage
 {
     public override string Type => "compiling";
@@ -200,6 +205,16 @@ public sealed record DeleteNodesRequest(string[] Ids, bool Deep = false);
 public sealed record MoveNodeRequest(string Id, string? From = null, string? To = null, int? Index = null);
 
 public sealed record SetModesRequest(ModeRow[] Rows);
+
+public sealed record RenameRequest(string Id, string Name);
+
+public sealed record NewGroupRequest(string? Parent = null);
+
+public sealed record MakeBaseRequest(string Parent, string Child);
+
+public sealed record DuplicateRequest(string Id, string? Parent = null);
+
+public sealed record ClipboardRequest(string Action);
 
 public sealed record ModeRow(string Parent, string Child, string Mode);
 

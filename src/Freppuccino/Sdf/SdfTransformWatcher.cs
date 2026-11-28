@@ -145,7 +145,7 @@ public static class SdfTransformWatcher
     }
 
     /// <summary>All SDF.* key/value pairs, sorted; identical for an object and its fresh copies.</summary>
-    private static string Fingerprint(ObjectAttributes attributes)
+    internal static string Fingerprint(ObjectAttributes attributes)
     {
         var sb = new StringBuilder();
         foreach (var key in SdfKeys(attributes).OrderBy(k => k, StringComparer.Ordinal))

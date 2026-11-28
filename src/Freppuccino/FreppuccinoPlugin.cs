@@ -33,6 +33,7 @@ public class FreppuccinoPlugin : PlugIn
         FrepTrees.Install();
         Selection.FrepSelection.Install();
         Selection.FrepCarriers.Install();
+        Scene.FrepDuplicate.Install();
         Selection.FrepPicker.Install();
         Conduit = new ShaderConduit { Enabled = true };
         Panels.RegisterPanel(this, typeof(FrepPanel), FrepPanel.Caption, GetType().Assembly,
@@ -52,6 +53,7 @@ public class FreppuccinoPlugin : PlugIn
         tree.Write(archive);
         ShaderCache.Write(archive, StoredShader(options));
         tree.WriteModes(archive);
+        tree.WriteLabels(archive);
     }
 
     static string? StoredShader(FileWriteOptions options) =>
@@ -69,9 +71,13 @@ public class FreppuccinoPlugin : PlugIn
         if (minor >= 4)
             try { ShaderCache.Read(archive); cacheRead = true; }
             catch (Exception ex) { RhinoApp.WriteLine($"Freppuccino: the shader saved in this file could not be read ({ex.Message}); it will be compiled."); }
+        bool modesRead = false;
         if (minor >= 5)
-            try { tree = cacheRead ? tree.ReadModes(archive) : throw new InvalidDataException("unreadable shader cache before them"); }
+            try { tree = cacheRead ? tree.ReadModes(archive) : throw new InvalidDataException("unreadable shader cache before them"); modesRead = true; }
             catch (Exception ex) { RhinoApp.WriteLine($"Freppuccino: the add/subtract/intersect modes in this file could not be read ({ex.Message}); groups open with their closest preset."); }
+        if (modesRead)
+            try { tree = tree.ReadLabels(archive); }
+            catch (Exception) { }
         FrepTrees.Apply(doc, tree);
     }
 

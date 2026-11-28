@@ -27,17 +27,20 @@ public sealed partial class FrepPicker : MouseCallback
 {
     static FrepPicker? instance;
     static int sessions;
+    static Action<RhinoDoc, FrepOperand>? sessionPick;
 
     public static void Install() => instance ??= new FrepPicker { Enabled = true };
 
     /// While a session is open the picker also acts during a running command (FrepMesh's pick-blends prompt).
-    public static IDisposable BeginSession()
+    public static IDisposable BeginSession(Action<RhinoDoc, FrepOperand>? pick = null)
     {
         sessions++;
-        return new Session();
+        var session = new Session(sessionPick);
+        sessionPick = pick;
+        return session;
     }
 
-    sealed class Session : IDisposable
+    sealed class Session(Action<RhinoDoc, FrepOperand>? previous) : IDisposable
     {
         bool done;
         public void Dispose()
@@ -45,6 +48,7 @@ public sealed partial class FrepPicker : MouseCallback
             if (done) return;
             done = true;
             sessions--;
+            sessionPick = previous;
         }
     }
 
@@ -115,15 +119,24 @@ public sealed partial class FrepPicker : MouseCallback
     {
         var doc = view.Document;
         var vp = view.ActiveViewport;
+        var tied = RootTies(doc, vp, client);
+        if (tied.Count > 1)
+        {
+            e.Cancel = true;
+            var order = 0.0;
+            pending = new Pending(doc, [.. tied.Select(r => RootCandidate(doc, r, order++))], PickMode.Root, SessionMenu: true, At: view.ClientToScreen(e.ViewportPoint));
+            return;
+        }
         var hit = PickOutline(doc, vp, client, rootsToo: true, out _, out _)?.Root ?? PickRoot(doc, vp, client);
         if (hit == null && !RhinoUnder(view, e.ViewportPoint))
         {
-            var inst = PickInstance(doc, vp, client, out var ambiguous);
-            if (inst != null) hit = inst.Root;
-            else if (ambiguous)
+            var roots = PickInstanceTies(doc, vp, client).Select(i => i.Root).Distinct().ToList();
+            if (roots.Count == 1) hit = roots[0];
+            else if (roots.Count > 1)
             {
                 e.Cancel = true;
-                pending = new Pending(doc, [], PickMode.Root, Ambiguous: true);
+                var depth = 0.0;
+                pending = new Pending(doc, [.. roots.Select(r => RootCandidate(doc, r, depth++))], PickMode.Root, SessionMenu: true, At: view.ClientToScreen(e.ViewportPoint));
                 return;
             }
         }
@@ -132,7 +145,39 @@ public sealed partial class FrepPicker : MouseCallback
         pending = new Pending(doc, [], PickMode.Root, Session: root);
     }
 
-    sealed record Pending(RhinoDoc Doc, List<Candidate> Choices, PickMode Mode, bool Ambiguous = false, FrepOperand? Session = null, System.Drawing.Point At = default);
+    static List<FrepOperand> RootTies(RhinoDoc doc, RhinoViewport vp, Point2d client)
+    {
+        var scene = FrepScene.Get(doc);
+        if (scene.Program == null) return [];
+        var ray = Ray(vp, client);
+        var fields = RootFields(scene);
+        var surface = new List<(FrepOperand Root, double T)>();
+        foreach (var (root, field, box) in fields)
+            if (March(field, box, ray) is { } t) surface.Add((root, t));
+        if (surface.Count > 0)
+        {
+            var best = surface.Min(h => h.T);
+            double tol = 4 * (ray.EpsConst + ray.EpsSlope * best);
+            return [.. surface.Where(h => h.T - best <= tol).OrderBy(h => h.T).Select(h => h.Root).Distinct()];
+        }
+        var outlines = new List<(FrepOperand Root, double Px)>();
+        var radii = Radii.Where(r => r <= RootOutlinePixels).ToArray();
+        var rings = radii.Select(r => Ring.Select(d => Ray(vp, client + d * r)).Prepend(ray).ToArray()).ToArray();
+        foreach (var (root, field, box) in fields)
+            for (int i = 0; i < radii.Length; i++)
+                if (OutlineHit(field, box, rings[i]) != null)
+                {
+                    outlines.Add((root, radii[i]));
+                    break;
+                }
+        foreach (var (inst, curves) in ControlOutlines.Pickable(doc, vp))
+            if (ScreenDistance(curves, vp, client) is var px && px <= RootOutlinePixels) outlines.Add((inst.Root, px));
+        if (outlines.Count == 0) return [];
+        var nearest = outlines.Min(h => h.Px);
+        return [.. outlines.Where(h => h.Px - nearest <= SamePixels).OrderBy(h => h.Px).Select(h => h.Root).Distinct()];
+    }
+
+    sealed record Pending(RhinoDoc Doc, List<Candidate> Choices, PickMode Mode, bool Ambiguous = false, FrepOperand? Session = null, System.Drawing.Point At = default, bool SessionMenu = false);
     Pending? pending;
     Band? band;
 
@@ -212,9 +257,15 @@ public sealed partial class FrepPicker : MouseCallback
         if (p.Session is { } r)
         {
             // In a selection session clicks accumulate (a second click on a chosen blend unchooses it).
-            if (FrepSelection.Roots(p.Doc).Contains(r)) FrepSelection.DeselectRoot(p.Doc, r);
-            else FrepSelection.SelectRoot(p.Doc, r, add: true);
-            Picked?.Invoke(p.Doc);
+            SessionPick(p.Doc, r);
+            return;
+        }
+        if (p.SessionMenu)
+        {
+            Ui.PickMenuForm.Show(p.Doc, p.At, p.Choices, c =>
+            {
+                if (c.Root is { } chosen) SessionPick(p.Doc, chosen);
+            });
             return;
         }
         if (p.Choices.Count == 1)
@@ -228,6 +279,14 @@ public sealed partial class FrepPicker : MouseCallback
             Apply(p.Doc, c, p.Mode);
             Picked?.Invoke(p.Doc);
         });
+    }
+
+    static void SessionPick(RhinoDoc doc, FrepOperand root)
+    {
+        if (sessionPick is { } pick) pick(doc, root);
+        else if (FrepSelection.Roots(doc).Contains(root)) FrepSelection.DeselectRoot(doc, root);
+        else FrepSelection.SelectRoot(doc, root, add: true);
+        Picked?.Invoke(doc);
     }
 
     // Per scene snapshot: one single-primitive field per control instance (its canonical leaf under T × P).

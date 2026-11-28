@@ -1,4 +1,4 @@
-import { Box, Code2, Loader2, Settings, Sparkles, X } from 'lucide-react'
+import { Box, Code2, FolderPlus, Loader2, Settings, Sparkles, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Badge } from '@/components/ui/badge'
@@ -45,6 +45,21 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || (e.target as HTMLElement | null)?.closest('input, textarea')) return
       send({ type: 'select', ids: [], mode: 'replace' })
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return
+      const action = ({ c: 'copy', x: 'cut', v: 'paste' } as const)[e.key.toLowerCase() as 'c' | 'x' | 'v']
+      if (!action) return
+      const target = e.target as HTMLElement | null
+      if (target?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]') || target?.isContentEditable) return
+      if (action !== 'paste' && window.getSelection()?.toString()) return
+      e.preventDefault()
+      send({ type: 'clipboard', action })
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -148,7 +163,9 @@ export default function App() {
       <div className={cn('flex min-h-0 flex-1 flex-col', tab !== 'scene' && 'hidden')}>
         <div className="flex h-9 shrink-0 items-center px-4 text-muted-foreground">
           <span className="type-label">Browser</span>
-          <span className="type-numeric ml-auto">{byId.size}</span>
+          <Button size="xs" variant="ghost" className="ml-auto -mr-2" onClick={() => send({ type: 'newGroup' })}>
+            <FolderPlus /> New Group
+          </Button>
         </div>
         <ScrollArea className="min-h-24 flex-1">
           <SceneTree

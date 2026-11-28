@@ -1,16 +1,18 @@
-import { Check, ChevronRight, Eye, EyeOff, Lock, Trash2, Ungroup } from 'lucide-react'
-import { useEffect, useRef, useState, type DragEvent, type MouseEvent } from 'react'
+import { Check, ChevronRight, Copy, Crown, Eye, EyeOff, FolderPlus, Lock, Pencil, Trash2, Ungroup } from 'lucide-react'
+import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react'
 import { cn } from '@/lib/utils'
 import { BrandIcon, NodeIcon } from '@/components/brand-icon'
 import { BlendHint } from '@/components/blend-hint'
 import { Input } from '@/components/ui/input'
+import { NameEditor } from '@/components/name-editor'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { send, useHost } from '@/bridge/host'
+import { send, startRename, useHost } from '@/bridge/host'
 import { BASE_TIP, IDLE_TIPS, MODES, ROOT_TIP, rowIdle, rowMode } from '@/lib/scene'
 import type { Id, RowMode, SceneNode, SelectMode } from '@/bridge/protocol'
 
 type ModeRow = { parent: Id; child: Id }
 type ModeMenu = { x: number; y: number; rows: ModeRow[]; current: RowMode; key: string }
+type RowMenu = { x: number; y: number; id: Id; path: string; operation: boolean; group: boolean; parent: Id | null; canBase: boolean }
 
 function modeRows(scene: SceneNode[], selection: Set<Id>, clicked: ModeRow): ModeRow[] {
   if (!selection.has(clicked.child)) return [clicked]
@@ -48,15 +50,85 @@ export function SceneTree(props: {
       return next
     })
 
-  const [drag, setDrag] = useState<Drag | null>(null)
-  const [drop, setDrop] = useState<Drop | null>(null)
+  const [drag, setDragState] = useState<Drag | null>(null)
+  const [drop, setDropState] = useState<Drop | null>(null)
+  const dragRef = useRef<Drag | null>(null)
+  const dropRef = useRef<Drop | null>(null)
+  const pending = useRef<{ drag: Drag; x: number; y: number } | null>(null)
+  const targets = useRef(new Map<string, Target>())
+  const clickBlocked = useRef(false)
+  const [register] = useState(() => (path: string, target: Target | null) => {
+    if (target) targets.current.set(path, target)
+    else targets.current.delete(path)
+  })
+  const setDrop = (d: Drop | null) => {
+    if (dropRef.current?.path === d?.path && dropRef.current?.zone === d?.zone) return
+    dropRef.current = d
+    setDropState(d)
+  }
   const endDrag = () => {
-    setDrag(null)
+    pending.current = null
+    dragRef.current = null
+    setDragState(null)
     setDrop(null)
   }
-  const dnd: Dnd = { drag, drop, setDrag, setDrop, endDrag }
+  const hit = (x: number, y: number, d: Drag): Drop | null => {
+    const el = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-drop-path]')
+    if (!el) return null
+    const path = el.dataset.dropPath ?? ''
+    if (path === '') return d.from && !d.stuck ? { path: '', zone: 'root' } : null
+    const target = targets.current.get(path)
+    const r = el.getBoundingClientRect()
+    const zone = target?.zone((y - r.top) / r.height, d) ?? null
+    return zone ? { path, zone } : null
+  }
+  useEffect(() => {
+    const move = (e: globalThis.PointerEvent) => {
+      const p = pending.current
+      if (!p) return
+      if (!dragRef.current) {
+        if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < 4) return
+        dragRef.current = p.drag
+        setDragState(p.drag)
+      }
+      setDrop(hit(e.clientX, e.clientY, dragRef.current))
+    }
+    const up = (e: globalThis.PointerEvent) => {
+      const d = dragRef.current
+      if (d) {
+        const at = hit(e.clientX, e.clientY, d)
+        if (at?.zone === 'root') send({ type: 'moveNode', id: d.id, from: d.from, to: null })
+        else if (at) targets.current.get(at.path)?.drop(at.zone, d)
+        clickBlocked.current = true
+        setTimeout(() => (clickBlocked.current = false), 0)
+      }
+      endDrag()
+    }
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && pending.current) endDrag()
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', endDrag)
+    window.addEventListener('keydown', key)
+    return () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', endDrag)
+      window.removeEventListener('keydown', key)
+    }
+  }, [])
+  const dnd: Dnd = {
+    drag,
+    drop,
+    begin: (e, d) => {
+      pending.current = { drag: d, x: e.clientX, y: e.clientY }
+    },
+    register,
+    clickBlocked: () => clickBlocked.current,
+  }
 
-  const [menu, setMenu] = useState<{ x: number; y: number; id: Id; operation: boolean } | null>(null)
+  const [menu, setMenu] = useState<RowMenu | null>(null)
   const [modeMenu, setModeMenu] = useState<ModeMenu | null>(null)
   useEffect(() => {
     if (!menu && !modeMenu) return
@@ -126,19 +198,9 @@ export function SceneTree(props: {
           ))}
         </div>
       )}
-      {drag?.from && !drag.stuck && !drag.placement && (
+      {drag?.from && !drag.stuck && (
         <div
-          onDragOver={(e) => {
-            e.preventDefault()
-            e.dataTransfer.dropEffect = 'move'
-            if (drop?.zone !== 'root') setDrop({ path: '', zone: 'root' })
-          }}
-          onDragLeave={() => setDrop(null)}
-          onDrop={(e) => {
-            e.preventDefault()
-            send({ type: 'moveNode', id: drag.id, from: drag.from, to: null })
-            endDrag()
-          }}
+          data-drop-path=""
           className={cn(
             'type-small sticky bottom-0 mx-2 mb-2 grid h-9 place-items-center rounded-sm border border-dashed bg-background text-muted-foreground',
             drop?.zone === 'root' && 'border-primary bg-accent/50 text-foreground',
@@ -154,6 +216,54 @@ export function SceneTree(props: {
           style={{ left: menu.x, top: menu.y }}
           onPointerDown={(e) => e.stopPropagation()}
         >
+          <button
+            type="button"
+            role="menuitem"
+            className="type-small flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-accent"
+            onClick={() => {
+              startRename(menu.id, menu.path)
+              setMenu(null)
+            }}
+          >
+            <Pencil className="size-3.5" /> Rename
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="type-small flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-accent"
+            onClick={() => {
+              send({ type: 'duplicate', id: menu.id, ...(menu.parent ? { parent: menu.parent } : {}) })
+              setMenu(null)
+            }}
+          >
+            <Copy className="size-3.5" /> Duplicate
+          </button>
+          {menu.group && (
+            <button
+              type="button"
+              role="menuitem"
+              className="type-small flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-accent"
+              onClick={() => {
+                send({ type: 'newGroup', parent: menu.id })
+                setMenu(null)
+              }}
+            >
+              <FolderPlus className="size-3.5" /> Add Nested Group
+            </button>
+          )}
+          {menu.canBase && menu.parent && (
+            <button
+              type="button"
+              role="menuitem"
+              className="type-small flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-accent"
+              onClick={() => {
+                send({ type: 'makeBase', parent: menu.parent!, child: menu.id })
+                setMenu(null)
+              }}
+            >
+              <Crown className="size-3.5" /> Make Base Object
+            </button>
+          )}
           {menu.operation && (
             <button
               type="button"
@@ -184,18 +294,19 @@ export function SceneTree(props: {
   )
 }
 
-type Drag = { id: Id; from: Id | null; placement?: string; index: number; inside: Set<Id>; stuck: boolean }
+type Drag = { id: Id; from: Id | null; index: number; inside: Set<Id>; stuck: boolean }
 type Drop = { path: string; zone: 'before' | 'after' | 'into' | 'root' }
+type Target = { zone: (y: number, drag: Drag) => Drop['zone'] | null; drop: (zone: Drop['zone'], drag: Drag) => void }
 type Dnd = {
   drag: Drag | null
   drop: Drop | null
-  setDrag: (d: Drag | null) => void
-  setDrop: (d: Drop | null) => void
-  endDrag: () => void
+  begin: (e: PointerEvent, drag: Drag) => void
+  register: (path: string, target: Target | null) => void
+  clickBlocked: () => boolean
 }
 
 const isCombine = (n: SceneNode | null) => !n || n.op === 'group'
-const placedLike = (drag: Drag, target: SceneNode | null) => (target?.placement ?? undefined) === drag.placement
+const placeable = (target: SceneNode | null) => target?.placement !== 'mixed'
 
 function subtreeIds(node: SceneNode, into = new Set<Id>()): Set<Id> {
   into.add(node.id)
@@ -216,7 +327,7 @@ function TreeRow(props: {
   onToggle: (id: Id) => void
   onSelect: (ids: Id[], mode: SelectMode) => void
   onSetVisible: (id: Id, visible: boolean) => void
-  onDeleteMenu: (menu: { x: number; y: number; id: Id; operation: boolean }) => void
+  onDeleteMenu: (menu: RowMenu) => void
   modeMenuKey: string | null
   onModeMenu: (at: DOMRect, row: ModeRow, current: RowMode, key: string) => void
 }) {
@@ -226,19 +337,19 @@ function TreeRow(props: {
   const selected = selection.has(node.id)
 
   const canDelete = !node.missing
+  const renamingHere = useHost((s) => s.renaming?.id === node.id && (s.renaming.place === null || s.renaming.place === props.path))
 
   const onClick = (e: MouseEvent) => {
+    if (dnd.clickBlocked()) return
     const mode: SelectMode = e.ctrlKey || e.metaKey ? 'toggle' : e.shiftKey ? 'add' : 'replace'
     props.onSelect([node.id], mode)
   }
 
-  const zoneAt = (e: DragEvent<HTMLDivElement>, drag: Drag): Drop['zone'] | null => {
+  const zoneAt = (y: number, drag: Drag): Drop['zone'] | null => {
     if (drag.stuck) return null
-    const r = e.currentTarget.getBoundingClientRect()
-    const y = (e.clientY - r.top) / r.height
     const canInto = node.kind === 'operation' && isCombine(node) && !node.missing && !drag.inside.has(node.id) &&
-      drag.from !== node.id && placedLike(drag, node)
-    const canBeside = isCombine(parent) && !(parent && drag.inside.has(parent.id)) && node.id !== drag.id && placedLike(drag, parent)
+      drag.from !== node.id && placeable(node)
+    const canBeside = isCombine(parent) && !(parent && drag.inside.has(parent.id)) && node.id !== drag.id && placeable(parent)
     if (canInto && (!canBeside || (y > 0.25 && y < 0.75))) return 'into'
     if (!canBeside) return null
     return y < 0.5 ? 'before' : 'after'
@@ -261,6 +372,11 @@ function TreeRow(props: {
   }
 
   const dropZone = dnd.drop?.path === props.path ? dnd.drop.zone : null
+  useEffect(() => {
+    dnd.register(props.path, { zone: zoneAt, drop: onDrop })
+  })
+  const { register } = dnd
+  useEffect(() => () => register(props.path, null), [register, props.path])
 
   const expandTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cancelExpand = () => {
@@ -279,42 +395,26 @@ function TreeRow(props: {
   return (
     <li role="treeitem" aria-selected={selected} aria-expanded={hasChildren ? open : undefined}>
       <div
-        draggable={!node.missing}
-        onDragStart={(e) => {
-          if ((e.target as HTMLElement).closest('input')) return e.preventDefault()
-          e.stopPropagation()
-          e.dataTransfer.effectAllowed = 'move'
-          e.dataTransfer.setData('text/plain', node.id)
-          dnd.setDrag({ id: node.id, from: parent?.id ?? null, placement: parent?.placement, index, inside: subtreeIds(node), stuck: !isCombine(parent) || parent?.placement === 'mixed' })
-        }}
-        onDragEnd={dnd.endDrag}
-        onDragOver={(e) => {
-          const zone = dnd.drag && zoneAt(e, dnd.drag)
-          if (!zone) {
-            if (dropZone) dnd.setDrop(null)
-            return
-          }
-          e.preventDefault()
-          e.stopPropagation()
-          e.dataTransfer.dropEffect = 'move'
-          if (dropZone !== zone) dnd.setDrop({ path: props.path, zone })
-        }}
-        onDragLeave={(e) => {
-          if (dropZone && !e.currentTarget.contains(e.relatedTarget as Node | null)) dnd.setDrop(null)
-        }}
-        onDrop={(e) => {
-          e.preventDefault()
-          e.stopPropagation()
-          const zone = dnd.drag && zoneAt(e, dnd.drag)
-          if (dnd.drag && zone) onDrop(zone, dnd.drag)
-          dnd.endDrag()
+        data-drop-path={props.path}
+        onPointerDown={(e) => {
+          if (e.button !== 0 || node.missing || renamingHere || (e.target as HTMLElement).closest('input, button')) return
+          dnd.begin(e, { id: node.id, from: parent?.id ?? null, index, inside: subtreeIds(node), stuck: !isCombine(parent) || parent?.placement === 'mixed' })
         }}
         onClick={onClick}
         onContextMenu={(e) => {
           if (!canDelete || (e.target as HTMLElement).closest('input')) return
           e.preventDefault()
           props.onSelect([node.id], 'replace')
-          props.onDeleteMenu({ x: e.clientX, y: e.clientY, id: node.id, operation: node.kind === 'operation' })
+          props.onDeleteMenu({
+            x: e.clientX,
+            y: e.clientY,
+            id: node.id,
+            path: props.path,
+            operation: node.kind === 'operation',
+            group: node.op === 'group',
+            parent: parent?.id ?? null,
+            canBase: parent?.op === 'group' && (index > 0 || rowMode(parent, index) !== 'add'),
+          })
         }}
         className={cn(
           'group relative mx-2 flex h-7 cursor-default items-center gap-1.5 rounded-sm pr-1 select-none hover:bg-accent/50',
@@ -344,9 +444,12 @@ function TreeRow(props: {
         </button>
         <ModeCell {...props} />
         <NodeIcon node={node} className="size-5" />
-        <span className={cn('min-w-0 flex-1 truncate', node.kind === 'operation' && 'font-extrabold')}>
-          {props.labels.get(node.id)}
-        </span>
+        <NameEditor
+          id={node.id}
+          place={props.path}
+          label={props.labels.get(node.id) ?? ''}
+          className={cn('flex-1', node.kind === 'operation' && 'font-extrabold')}
+        />
         <span className="ml-auto flex shrink-0 items-center gap-0.5">
           {(node.op === 'group' || node.op === 'blend') && !node.missing && (
             <BlendField id={node.id} op={node.op} k={node.k ?? 0} />
