@@ -106,7 +106,7 @@ export function labelNodes(scene: SceneNode[]): Map<string, string> {
       const stem = nameStem(node)
       const i = (counters.get(stem) ?? 0) + 1
       counters.set(stem, i)
-      labels.set(node.id, node.custom ? `${stem} ${i}` : (node.name ?? `${stem} ${i}`))
+      labels.set(node.id, node.name ?? `${stem} ${i}`)
       if (node.children) walk(node.children)
     }
   }

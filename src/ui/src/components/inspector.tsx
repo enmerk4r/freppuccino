@@ -8,6 +8,7 @@ import { BlendHint } from '@/components/blend-hint'
 import { ParamSlider } from '@/components/param-slider'
 import { ColorField } from '@/components/color-field'
 import { CodeView } from '@/components/code-view'
+import { NameEditor } from '@/components/name-editor'
 import { send, useHost } from '@/bridge/host'
 import type { Id, OperationKind, SceneNode } from '@/bridge/protocol'
 import { OPERATIONS, displayParams, isDeform, typeLabel } from '@/lib/scene'
@@ -51,12 +52,14 @@ export function Inspector(props: {
   )
 }
 
-function Section(props: { title: string; badge?: string; children: React.ReactNode; icon?: React.ReactNode }) {
+function Section(props: { title: string; badge?: string; children: React.ReactNode; icon?: React.ReactNode; nameId?: Id }) {
   return (
     <section className="grid gap-3 px-4 py-4">
       <header className="flex min-w-0 items-center gap-2">
         {props.icon}
-        <h2 className="type-heading truncate">{props.title}</h2>
+        <h2 className="type-heading flex min-w-0">
+          {props.nameId ? <NameEditor id={props.nameId} label={props.title} place="inspector" className="w-full" /> : <span className="truncate">{props.title}</span>}
+        </h2>
         {props.badge && <Badge variant="secondary" className="ml-auto">{props.badge}</Badge>}
       </header>
       {props.children}
@@ -161,7 +164,7 @@ export function PrimitiveSection(props: {
   }, [node.id])
 
   return (
-    <Section title={props.labels.get(node.id) ?? ''} badge={typeLabel(node)} icon={<NodeIcon node={node} className="size-6" />}>
+    <Section title={props.labels.get(node.id) ?? ''} nameId={node.id} badge={typeLabel(node)} icon={<NodeIcon node={node} className="size-6" />}>
       <ColorField label="Color" value={node.color ?? '#FCFCFC'} onChange={previewColor} onCommit={commitColor} />
       {fn && (
         <>
@@ -301,6 +304,7 @@ function CombineSection(props: { operands: SceneNode[]; labels: Map<string, stri
   return (
     <Section
       title={existing ? (labels.get(existing.id) ?? 'Group') : 'Combine'}
+      nameId={existing?.id}
       badge={existing ? 'Group' : `${operands.length} operands`}
       icon={existing ? <NodeIcon node={existing} className="size-6" /> : <BrandIcon name={OPERATIONS[op].icon} className="size-6" />}
     >
@@ -390,7 +394,7 @@ function DeformSection(props: { node: SceneNode; labels: Map<string, string> }) 
   }, [node.id])
 
   return (
-    <Section title={labels.get(node.id) ?? ''} badge={typeLabel(node)} icon={<NodeIcon node={node} className="size-6" />}>
+    <Section title={labels.get(node.id) ?? ''} nameId={node.id} badge={typeLabel(node)} icon={<NodeIcon node={node} className="size-6" />}>
       {node.refMissing && (
         <p className="type-small text-muted-foreground">{node.op === 'repeat' ? 'Box' : 'Axis line'} deleted; drawn unwarped.</p>
       )}
@@ -421,7 +425,7 @@ function DeformSection(props: { node: SceneNode; labels: Map<string, string> }) 
 function BlendSection(props: { node: SceneNode; labels: Map<string, string> }) {
   const { node, labels } = props
   return (
-    <Section title={labels.get(node.id) ?? ''} badge="Blend" icon={<BrandIcon name="blend" className="size-6" />}>
+    <Section title={labels.get(node.id) ?? ''} nameId={node.id} badge="Blend" icon={<BrandIcon name="blend" className="size-6" />}>
       <BlendSlider id={node.id} k={node.k ?? 0} />
       <NodeActions id={node.id} />
     </Section>
@@ -491,7 +495,7 @@ function BlendSlider(props: { id: Id; k: number }) {
 function OffsetSection(props: { node: SceneNode; labels: Map<string, string> }) {
   const { node, labels } = props
   return (
-    <Section title={labels.get(node.id) ?? ''} badge="Offset" icon={<BrandIcon name="offset" className="size-6" />}>
+    <Section title={labels.get(node.id) ?? ''} nameId={node.id} badge="Offset" icon={<BrandIcon name="offset" className="size-6" />}>
       <OffsetSlider id={node.id} k={node.k ?? 0} />
       <NodeActions id={node.id} />
     </Section>

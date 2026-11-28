@@ -364,13 +364,13 @@ public sealed class UiController : IDisposable
                 var names = n.Op.ParamNames();
                 bool refOk = doc.Objects.FindId(n.Ref) is { IsDeleted: false } r && FrepRefs.Fits(n.Op, r.Geometry);
                 return built[n.Id] = new SceneNode(
-                    Id: NodeKey(n.Id), Kind: SceneNodeKind.Operation, Name: $"{n.Op} {n.Id}", Visible: !n.Hidden, Locked: false,
+                    Id: NodeKey(n.Id), Kind: SceneNodeKind.Operation, Name: n.Label ?? $"{n.Op} {n.Id}", Visible: !n.Hidden, Locked: false,
                     Op: ToKind(n.Op), Params: names.Select((name, i) => (name, i)).ToDictionary(x => x.name, x => n.Param(x.i)),
                     K: null,
                     Children: children, Ref: ObjectKey(n.Ref), RefMissing: refOk ? null : true);
             }
             return built[n.Id] = new SceneNode(
-                Id: NodeKey(n.Id), Kind: SceneNodeKind.Operation, Name: n.IsGroup ? $"Group {n.Id}" : $"{n.Op} {n.Id}", Visible: !n.Hidden, Locked: false,
+                Id: NodeKey(n.Id), Kind: SceneNodeKind.Operation, Name: n.Label ?? (n.IsGroup ? $"Group {n.Id}" : $"{n.Op} {n.Id}"), Visible: !n.Hidden, Locked: false,
                 Op: ToKind(n.Op), K: n.K, Children: children,
                 Placement: n.IsGroup ? PlacementKey(Placements(tree, n.Id, memo)) : null,
                 Modes: n.IsGroup ? [.. Enumerable.Range(0, n.Operands.Length).Select(i => ModeKey(n.ModeAt(i)))] : null);
@@ -425,7 +425,7 @@ public sealed class UiController : IDisposable
                 string stem = n.Kind == SceneNodeKind.Primitive && n.Custom == true ? $"Custom {type}-based FRep" : type;
                 int i = counters.GetValueOrDefault(stem) + 1;
                 counters[stem] = i;
-                labels[n.Id] = (n.Custom == true ? $"{stem} {i}" : n.Name ?? $"{stem} {i}", type);
+                labels[n.Id] = (n.Name ?? $"{stem} {i}", type);
                 if (n.Children != null) Walk(n.Children);
             }
         }
@@ -588,6 +588,18 @@ public sealed class UiController : IDisposable
                     break;
                 case "moveNode":
                     MoveNode(doc, Parse<MoveNodeRequest>(message));
+                    break;
+                case "rename":
+                    Rename(doc, Parse<RenameRequest>(message));
+                    break;
+                case "newGroup":
+                    NewGroup(doc, Parse<NewGroupRequest>(message));
+                    break;
+                case "makeBase":
+                    MakeBase(doc, Parse<MakeBaseRequest>(message));
+                    break;
+                case "duplicate":
+                    Duplicate(doc, Parse<DuplicateRequest>(message));
                     break;
                 case "setModes":
                     SetModes(doc, Parse<SetModesRequest>(message));
@@ -1027,6 +1039,89 @@ public sealed class UiController : IDisposable
         }
         if (!ReferenceEquals(next, tree)) FrepTrees.Set(doc, next, "Move in tree");
         doc.Views.Redraw();
+    }
+
+    void Rename(RhinoDoc doc, RenameRequest request)
+    {
+        var tree = FrepTrees.Get(doc);
+        var name = request.Name.Trim();
+        if (TryNode(tree, request.Id, out var n))
+        {
+            var next = tree.WithLabel(n, name);
+            if (!next.Find(n)!.Equals(tree.Find(n))) FrepTrees.Set(doc, next, "Rename");
+            return;
+        }
+        if (!Guid.TryParse(request.Id, out var id) || doc.Objects.FindId(id) is not { IsDeleted: false } obj) return;
+        if ((obj.Attributes.Name ?? "") == name) return;
+        var attributes = obj.Attributes.Duplicate();
+        attributes.Name = name;
+        uint record = doc.UndoRecordingIsActive ? 0 : doc.BeginUndoRecord("Rename");
+        try { doc.Objects.ModifyAttributes(obj, attributes, true); }
+        finally { if (record != 0) doc.EndUndoRecord(record); }
+        doc.Views.Redraw();
+    }
+
+    void NewGroup(RhinoDoc doc, NewGroupRequest request)
+    {
+        var tree = FrepTrees.Get(doc);
+        int? parent = null;
+        if (request.Parent is { } key)
+        {
+            if (!TryNode(tree, key, out var p) || !tree.Find(p)!.IsGroup)
+            {
+                web.Send(new NoticeMessage("warning", "Nested groups go inside a group."));
+                return;
+            }
+            parent = p;
+        }
+        FrepTree next;
+        FrepNode node;
+        try { (next, node) = tree.AddGroup(parent); }
+        catch (ArgumentException ex)
+        {
+            web.Send(new NoticeMessage("warning", ex.Message));
+            return;
+        }
+        FrepTrees.Set(doc, next, parent == null ? "New group" : "New nested group");
+        SelectNode(doc, node.Id);
+        doc.Views.Redraw();
+        web.Send(new BeginRenameMessage(NodeKey(node.Id)));
+    }
+
+    void MakeBase(RhinoDoc doc, MakeBaseRequest request)
+    {
+        var tree = FrepTrees.Get(doc);
+        if (!TryNode(tree, request.Parent, out var parent) || ParseOperand(tree, request.Child) is not { } child) return;
+        if (tree.Find(parent) is not { IsGroup: true } group || group.Operands.IndexOf(child) is var at && at < 0)
+        {
+            web.Send(new NoticeMessage("warning", "Only rows inside a group can become its base."));
+            return;
+        }
+        if (at == 0 && group.ModeAt(0) == Csg.FrepMode.Add) return;
+        FrepTree next;
+        try { next = tree.Move(child, parent, parent, 0); }
+        catch (ArgumentException ex)
+        {
+            web.Send(new NoticeMessage("warning", ex.Message));
+            return;
+        }
+        FrepTrees.Set(doc, next, "Make base");
+    }
+
+    void Duplicate(RhinoDoc doc, DuplicateRequest request)
+    {
+        var tree = FrepTrees.Get(doc);
+        if (ParseOperand(tree, request.Id) is not { } item) return;
+        int? parent = request.Parent is { } key && TryNode(tree, key, out var p) && tree.Find(p) is { } pn && pn.Operands.Contains(item) ? p : null;
+        var mode = parent is { } pid ? tree.Find(pid)!.ModeOf(item) ?? Csg.FrepMode.Add : Csg.FrepMode.Add;
+        var fragment = Scene.FrepDuplicate.Capture(doc, [new Scene.FrepFragmentItem(item, parent, mode)]);
+        var made = Scene.FrepDuplicate.Instantiate(doc, fragment, Transform.Identity, "Duplicate");
+        if (made.Count == 0)
+        {
+            web.Send(new NoticeMessage("warning", "Nothing to duplicate."));
+            return;
+        }
+        Scene.FrepDuplicate.Select(doc, made);
     }
 
     static string? PlacementKey(List<Transform> placements)

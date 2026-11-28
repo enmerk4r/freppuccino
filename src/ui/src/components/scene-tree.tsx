@@ -1,16 +1,18 @@
-import { Check, ChevronRight, Eye, EyeOff, Lock, Trash2, Ungroup } from 'lucide-react'
+import { Check, ChevronRight, Copy, Crown, Eye, EyeOff, FolderPlus, Lock, Pencil, Trash2, Ungroup } from 'lucide-react'
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent } from 'react'
 import { cn } from '@/lib/utils'
 import { BrandIcon, NodeIcon } from '@/components/brand-icon'
 import { BlendHint } from '@/components/blend-hint'
 import { Input } from '@/components/ui/input'
+import { NameEditor } from '@/components/name-editor'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { send, useHost } from '@/bridge/host'
+import { send, startRename, useHost } from '@/bridge/host'
 import { BASE_TIP, IDLE_TIPS, MODES, ROOT_TIP, rowIdle, rowMode } from '@/lib/scene'
 import type { Id, RowMode, SceneNode, SelectMode } from '@/bridge/protocol'
 
 type ModeRow = { parent: Id; child: Id }
 type ModeMenu = { x: number; y: number; rows: ModeRow[]; current: RowMode; key: string }
+type RowMenu = { x: number; y: number; id: Id; path: string; operation: boolean; group: boolean; parent: Id | null; canBase: boolean }
 
 function modeRows(scene: SceneNode[], selection: Set<Id>, clicked: ModeRow): ModeRow[] {
   if (!selection.has(clicked.child)) return [clicked]
@@ -56,7 +58,7 @@ export function SceneTree(props: {
   }
   const dnd: Dnd = { drag, drop, setDrag, setDrop, endDrag }
 
-  const [menu, setMenu] = useState<{ x: number; y: number; id: Id; operation: boolean } | null>(null)
+  const [menu, setMenu] = useState<RowMenu | null>(null)
   const [modeMenu, setModeMenu] = useState<ModeMenu | null>(null)
   useEffect(() => {
     if (!menu && !modeMenu) return
@@ -154,6 +156,54 @@ export function SceneTree(props: {
           style={{ left: menu.x, top: menu.y }}
           onPointerDown={(e) => e.stopPropagation()}
         >
+          <button
+            type="button"
+            role="menuitem"
+            className="type-small flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-accent"
+            onClick={() => {
+              startRename(menu.id, menu.path)
+              setMenu(null)
+            }}
+          >
+            <Pencil className="size-3.5" /> Rename
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="type-small flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-accent"
+            onClick={() => {
+              send({ type: 'duplicate', id: menu.id, ...(menu.parent ? { parent: menu.parent } : {}) })
+              setMenu(null)
+            }}
+          >
+            <Copy className="size-3.5" /> Duplicate
+          </button>
+          {menu.group && (
+            <button
+              type="button"
+              role="menuitem"
+              className="type-small flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-accent"
+              onClick={() => {
+                send({ type: 'newGroup', parent: menu.id })
+                setMenu(null)
+              }}
+            >
+              <FolderPlus className="size-3.5" /> Add Nested Group
+            </button>
+          )}
+          {menu.canBase && menu.parent && (
+            <button
+              type="button"
+              role="menuitem"
+              className="type-small flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-accent"
+              onClick={() => {
+                send({ type: 'makeBase', parent: menu.parent!, child: menu.id })
+                setMenu(null)
+              }}
+            >
+              <Crown className="size-3.5" /> Make Base Object
+            </button>
+          )}
           {menu.operation && (
             <button
               type="button"
@@ -216,7 +266,7 @@ function TreeRow(props: {
   onToggle: (id: Id) => void
   onSelect: (ids: Id[], mode: SelectMode) => void
   onSetVisible: (id: Id, visible: boolean) => void
-  onDeleteMenu: (menu: { x: number; y: number; id: Id; operation: boolean }) => void
+  onDeleteMenu: (menu: RowMenu) => void
   modeMenuKey: string | null
   onModeMenu: (at: DOMRect, row: ModeRow, current: RowMode, key: string) => void
 }) {
@@ -226,6 +276,7 @@ function TreeRow(props: {
   const selected = selection.has(node.id)
 
   const canDelete = !node.missing
+  const renamingHere = useHost((s) => s.renaming?.id === node.id && (s.renaming.place === null || s.renaming.place === props.path))
 
   const onClick = (e: MouseEvent) => {
     const mode: SelectMode = e.ctrlKey || e.metaKey ? 'toggle' : e.shiftKey ? 'add' : 'replace'
@@ -279,7 +330,7 @@ function TreeRow(props: {
   return (
     <li role="treeitem" aria-selected={selected} aria-expanded={hasChildren ? open : undefined}>
       <div
-        draggable={!node.missing}
+        draggable={!node.missing && !renamingHere}
         onDragStart={(e) => {
           if ((e.target as HTMLElement).closest('input')) return e.preventDefault()
           e.stopPropagation()
@@ -314,7 +365,16 @@ function TreeRow(props: {
           if (!canDelete || (e.target as HTMLElement).closest('input')) return
           e.preventDefault()
           props.onSelect([node.id], 'replace')
-          props.onDeleteMenu({ x: e.clientX, y: e.clientY, id: node.id, operation: node.kind === 'operation' })
+          props.onDeleteMenu({
+            x: e.clientX,
+            y: e.clientY,
+            id: node.id,
+            path: props.path,
+            operation: node.kind === 'operation',
+            group: node.op === 'group',
+            parent: parent?.id ?? null,
+            canBase: parent?.op === 'group' && (index > 0 || rowMode(parent, index) !== 'add'),
+          })
         }}
         className={cn(
           'group relative mx-2 flex h-7 cursor-default items-center gap-1.5 rounded-sm pr-1 select-none hover:bg-accent/50',
@@ -344,9 +404,12 @@ function TreeRow(props: {
         </button>
         <ModeCell {...props} />
         <NodeIcon node={node} className="size-5" />
-        <span className={cn('min-w-0 flex-1 truncate', node.kind === 'operation' && 'font-extrabold')}>
-          {props.labels.get(node.id)}
-        </span>
+        <NameEditor
+          id={node.id}
+          place={props.path}
+          label={props.labels.get(node.id) ?? ''}
+          className={cn('flex-1', node.kind === 'operation' && 'font-extrabold')}
+        />
         <span className="ml-auto flex shrink-0 items-center gap-0.5">
           {(node.op === 'group' || node.op === 'blend') && !node.missing && (
             <BlendField id={node.id} op={node.op} k={node.k ?? 0} />

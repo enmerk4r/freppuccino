@@ -69,6 +69,7 @@ Ids are strings: a primitive's Rhino object id (GUID), or a CSG node's name (`N3
 | `scene {scene}` | object added/deleted/replaced/attributes changed, CSG tree changed (coalesced on Idle) |
 | `selection {ids}` | Rhino selection or panel node selection changed |
 | `notice {level, text}` | feedback, e.g. a rejected `setParam` value |
+| `beginRename {id}` | `newGroup` made a group: the page puts its name in edit mode |
 | `aiToolResult {callId, ok, result?, error?}` | reply to `aiTool` ([ai.md](ai.md)) |
 
 | Page → host | Status |
@@ -85,7 +86,11 @@ Ids are strings: a primitive's Rhino object id (GUID), or a CSG node's name (`N3
 | `setModes {rows: [{parent, child, mode}]}` | ✅ set the mode (`add` / `subtract` / `intersect`) of each row `child` in group `parent`; one "Set mode(s)" undo step. The tree's mode menu sends every selected row that has a mode button |
 | `setNodeParam {id, name, value, preview?}` | ✅ edit a twist/bend/repeat param; same preview/commit gesture as `setOperation` |
 | `deleteNodes {ids}` | ✅ nodes still used by other nodes are kept |
-| `moveNode {id, from, to, index?}` | ✅ tree drag: detach `id` from node `from` (null: it is a root) and insert it into `to` at `index` (null `to`: make it a root). `to` must be a group. The row keeps its mode from the group it left; a row from the top level arrives as add; moving to the top level drops it. An operation the drop leaves empty is removed. Refused with a notice: cycles, emptying a warp, and drops whose old and new parents place the node differently (accumulated transforms differ, or a parent is reached by paths with different transforms). Group rows carry `placement` (omitted = identity, `"mixed"` = several), so the tree refuses those drops while hovering. One "Move in tree" undo step |
+| `moveNode {id, from, to, index?}` | ✅ tree drag: detach `id` from node `from` (null: it is a root) and insert it into `to` at `index` (null `to`: make it a root). `to` must be a group. The row keeps its mode from the group it left; a row from the top level arrives as add; moving to the top level drops it. A group the drop leaves empty stays (empty groups draw nothing); another operation it leaves empty is removed. Refused with a notice: cycles, emptying a warp, and drops whose old and new parents place the node differently (accumulated transforms differ, or a parent is reached by paths with different transforms). Group rows carry `placement` (omitted = identity, `"mixed"` = several), so the tree refuses those drops while hovering. One "Move in tree" undo step |
+| `rename {id, name}` | ✅ primitive: its Rhino object name; node: `FrepNode.Label`, saved with the tree. Empty = the default label. One "Rename" undo step |
+| `newGroup {parent?}` | ✅ empty group at the top level, or appended to group `parent`; selects it and answers `beginRename`. One undo step |
+| `makeBase {parent, child}` | ✅ move row `child` to the top of group `parent` as its base (`add`); the old base stays as an `add` row. One "Make base" undo step |
+| `duplicate {id, parent?}` | ✅ copy a primitive or a node's whole subtree (new primitives, warp references and nodes, same modes and placement) right after the original in `parent`, or at the top level; selects the copy. Ctrl+C/Ctrl+V and Alt+drag / Copy use the same copy |
 | `setColor {id, color, preview?}` | ✅ write `SDF.Color` (`"#RRGGBB"`) on a primitive; same preview/commit gesture as `setOperation` (one "F-rep color" undo step per picker drag) |
 | `setParam {id, name, value, preview?}` | ✅ write `SDF.<name>` on a primitive and rebuild its proxy brep (`PrimitiveProxy`); same preview/commit gesture as `setOperation` (one "Edit F-rep parameter" undo step per drag). Sizes must be > 0 (cone radii ≥ 0). sdUser also takes `L` (> 0) and `u.<param>` (declared in the code, any finite value); both written round-trip exact, always stored |
 | `aiTool {callId, tool, args, source?}` | ✅ AI agent tool call (`Ai/AiTools.cs`), see [ai.md](ai.md). The Script tab sends the same calls with `source: "script"` (undo label "Script: …" instead of "AI: …") |

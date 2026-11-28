@@ -1,4 +1,4 @@
-import { Box, Code2, Loader2, Settings, Sparkles, X } from 'lucide-react'
+import { Box, Code2, FolderPlus, Loader2, Settings, Sparkles, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Badge } from '@/components/ui/badge'
@@ -148,7 +148,9 @@ export default function App() {
       <div className={cn('flex min-h-0 flex-1 flex-col', tab !== 'scene' && 'hidden')}>
         <div className="flex h-9 shrink-0 items-center px-4 text-muted-foreground">
           <span className="type-label">Browser</span>
-          <span className="type-numeric ml-auto">{byId.size}</span>
+          <Button size="xs" variant="ghost" className="ml-auto -mr-2" onClick={() => send({ type: 'newGroup' })}>
+            <FolderPlus /> New Group
+          </Button>
         </div>
         <ScrollArea className="min-h-24 flex-1">
           <SceneTree

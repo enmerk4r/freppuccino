@@ -275,7 +275,7 @@ public static class FrepScene
     {
         dirty = false;
         docSerial = doc.RuntimeSerialNumber;
-        tree = FrepTrees.Get(doc);
+        tree = FrepTrees.Get(doc).Computational();
 
         // Prims first, so uniform rows for blends/warps are reserved up front; prims past the budget are dropped (= missing leaves).
         int budget = FrepShaderGen.PrimRowBudget(tree), rows = 0, dropped = 0, failed = 0;

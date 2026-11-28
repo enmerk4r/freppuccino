@@ -69,6 +69,7 @@ export interface HostState {
   compiling: number
   tabRequest: { tab: PanelTab; seq: number } | null
   doc: string
+  renaming: { id: Id; place: string | null; seq: number } | null
 }
 
 const transport = createTransport()
@@ -85,6 +86,7 @@ let state: HostState = {
   compiling: 0,
   tabRequest: null,
   doc: '',
+  renaming: null,
 }
 const listeners = new Set<() => void>()
 let noticeId = 0
@@ -127,6 +129,9 @@ transport.listen((m) => {
     case 'notice':
       set({ notice: { id: ++noticeId, level: m.level, text: m.text } })
       break
+    case 'beginRename':
+      startRename(m.id, null)
+      break
     case 'compiling':
       if (m.active !== state.compiling > 0) set({ compiling: m.active ? ++compileId : 0 })
       break
@@ -167,6 +172,16 @@ export function callTool(tool: string, args: Record<string, unknown>, timeoutMs 
     })
     transport.post({ type: 'aiTool', callId, tool, args, source })
   })
+}
+
+let renameSeq = 0
+
+export function startRename(id: Id, place: string | null) {
+  set({ renaming: { id, place, seq: ++renameSeq } })
+}
+
+export function endRename() {
+  if (state.renaming) set({ renaming: null })
 }
 
 export function dismissNotice(id: number) {
