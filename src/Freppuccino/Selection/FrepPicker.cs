@@ -119,6 +119,14 @@ public sealed partial class FrepPicker : MouseCallback
     {
         var doc = view.Document;
         var vp = view.ActiveViewport;
+        var tied = RootTies(doc, vp, client);
+        if (tied.Count > 1)
+        {
+            e.Cancel = true;
+            var order = 0.0;
+            pending = new Pending(doc, [.. tied.Select(r => RootCandidate(doc, r, order++))], PickMode.Root, SessionMenu: true, At: view.ClientToScreen(e.ViewportPoint));
+            return;
+        }
         var hit = PickOutline(doc, vp, client, rootsToo: true, out _, out _)?.Root ?? PickRoot(doc, vp, client);
         if (hit == null && !RhinoUnder(view, e.ViewportPoint))
         {
@@ -135,6 +143,38 @@ public sealed partial class FrepPicker : MouseCallback
         if (hit is not { } root) return;
         e.Cancel = true;
         pending = new Pending(doc, [], PickMode.Root, Session: root);
+    }
+
+    static List<FrepOperand> RootTies(RhinoDoc doc, RhinoViewport vp, Point2d client)
+    {
+        var scene = FrepScene.Get(doc);
+        if (scene.Program == null) return [];
+        var ray = Ray(vp, client);
+        var fields = RootFields(scene);
+        var surface = new List<(FrepOperand Root, double T)>();
+        foreach (var (root, field, box) in fields)
+            if (March(field, box, ray) is { } t) surface.Add((root, t));
+        if (surface.Count > 0)
+        {
+            var best = surface.Min(h => h.T);
+            double tol = 4 * (ray.EpsConst + ray.EpsSlope * best);
+            return [.. surface.Where(h => h.T - best <= tol).OrderBy(h => h.T).Select(h => h.Root).Distinct()];
+        }
+        var outlines = new List<(FrepOperand Root, double Px)>();
+        var radii = Radii.Where(r => r <= RootOutlinePixels).ToArray();
+        var rings = radii.Select(r => Ring.Select(d => Ray(vp, client + d * r)).Prepend(ray).ToArray()).ToArray();
+        foreach (var (root, field, box) in fields)
+            for (int i = 0; i < radii.Length; i++)
+                if (OutlineHit(field, box, rings[i]) != null)
+                {
+                    outlines.Add((root, radii[i]));
+                    break;
+                }
+        foreach (var (inst, curves) in ControlOutlines.Pickable(doc, vp))
+            if (ScreenDistance(curves, vp, client) is var px && px <= RootOutlinePixels) outlines.Add((inst.Root, px));
+        if (outlines.Count == 0) return [];
+        var nearest = outlines.Min(h => h.Px);
+        return [.. outlines.Where(h => h.Px - nearest <= SamePixels).OrderBy(h => h.Px).Select(h => h.Root).Distinct()];
     }
 
     sealed record Pending(RhinoDoc Doc, List<Candidate> Choices, PickMode Mode, bool Ambiguous = false, FrepOperand? Session = null, System.Drawing.Point At = default, bool SessionMenu = false);
