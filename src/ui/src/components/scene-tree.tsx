@@ -1,4 +1,4 @@
-import { Check, ChevronRight, Copy, Crown, Eye, EyeOff, FolderPlus, Lock, Pencil, Trash2, Ungroup } from 'lucide-react'
+import { Check, ChevronRight, Copy, Crown, Eye, EyeOff, FolderPlus, Grid3x3, Lock, Pencil, Trash2, Ungroup } from 'lucide-react'
 import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react'
 import { cn } from '@/lib/utils'
 import { BrandIcon, NodeIcon } from '@/components/brand-icon'
@@ -249,6 +249,19 @@ export function SceneTree(props: {
               }}
             >
               <FolderPlus className="size-3.5" /> Add Nested Group
+            </button>
+          )}
+          {menu.parent === null && (
+            <button
+              type="button"
+              role="menuitem"
+              className="type-small flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-accent"
+              onClick={() => {
+                send({ type: 'meshRoot', id: menu.id })
+                setMenu(null)
+              }}
+            >
+              <Grid3x3 className="size-3.5" /> Mesh
             </button>
           )}
           {menu.canBase && menu.parent && (

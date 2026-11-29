@@ -24,7 +24,7 @@ public sealed partial class FrepPicker
 
     static Point3d At(PickRay r, double t) => new(r.Origin.X + r.Dir.X * t, r.Origin.Y + r.Dir.Y * t, r.Origin.Z + r.Dir.Z * t);
 
-    static bool Ordinary(RhinoObject o) => o is not FrepCarrier && !ControlOutlines.IsControl(o) && !Commands.FrepMeshCommand.IsBaked(o);
+    static bool Ordinary(RhinoObject o) => o is not FrepCarrier && !ControlOutlines.IsControl(o);
 
     static bool IsSurface(RhinoObject o) => o.ObjectType is ObjectType.Brep or ObjectType.Extrusion or ObjectType.Mesh or ObjectType.SubD or ObjectType.Surface;
 

@@ -604,6 +604,9 @@ public sealed class UiController : IDisposable
                 case "clipboard":
                     Clipboard(Parse<ClipboardRequest>(message));
                     break;
+                case "meshRoot":
+                    MeshRoot(doc, Parse<MeshRootRequest>(message));
+                    break;
                 case "setModes":
                     SetModes(doc, Parse<SetModesRequest>(message));
                     break;
@@ -1297,15 +1300,39 @@ public sealed class UiController : IDisposable
             return;
         }
         // Fails (returns false) if another command is already running.
-        if (!RhinoApp.RunScript("_" + request.Command, false))
+        if (!RunInRhino("_" + request.Command))
             web.Send(new NoticeMessage("warning", $"Couldn't start {request.Command}; finish the current command first."));
+    }
+
+    static bool RunInRhino(string script)
+    {
+        RhinoApp.SetFocusToMainWindow();
+        return RhinoApp.RunScript(script, false);
+    }
+
+    void MeshRoot(RhinoDoc doc, MeshRootRequest request)
+    {
+        if (Command.InCommand())
+        {
+            web.Send(new NoticeMessage("warning", "Couldn't start FrepMesh; finish the current command first."));
+            return;
+        }
+        var tree = FrepTrees.Get(doc);
+        if (ParseOperand(tree, request.Id) is not { } root || !Selection.FrepSelection.Structure(doc).Roots.Contains(root))
+        {
+            web.Send(new NoticeMessage("warning", "Only visible top-level rows can be meshed."));
+            return;
+        }
+        Selection.FrepSelection.SelectRoot(doc, root, add: false);
+        if (!RunInRhino("_FrepMesh"))
+            web.Send(new NoticeMessage("warning", "Couldn't start FrepMesh; finish the current command first."));
     }
 
     void Clipboard(ClipboardRequest request)
     {
         var command = request.Action switch { "copy" => "CopyToClipboard", "cut" => "Cut", "paste" => "Paste", _ => null };
         if (command == null) throw new JsonException($"unknown clipboard action '{request.Action}'");
-        if (!RhinoApp.RunScript("_" + command, false))
+        if (!RunInRhino("_" + command))
             web.Send(new NoticeMessage("warning", $"Couldn't run {command}; finish the current command first."));
     }
 
