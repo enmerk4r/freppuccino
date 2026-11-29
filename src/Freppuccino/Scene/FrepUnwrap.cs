@@ -41,8 +41,11 @@ public static class FrepUnwrap
         }
 
         foreach (var id in dropNodes)
-            if (nodes.TryGetValue(id, out var n) && !rows.Any(r => r.Child == FrepOperand.Node(id) && dropNodes.Contains(r.Parent)))
+        {
+            var parents = rows.Where(r => r.Child == FrepOperand.Node(id)).ToList();
+            if (nodes.TryGetValue(id, out var n) && (parents.Count == 0 || parents.Any(r => !dropNodes.Contains(r.Parent))))
                 Push(n, Transform.Identity, []);
+        }
 
         if (conflict != null)
         {
