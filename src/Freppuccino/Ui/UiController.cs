@@ -1291,8 +1291,14 @@ public sealed class UiController : IDisposable
             return;
         }
         // Fails (returns false) if another command is already running.
-        if (!RhinoApp.RunScript("_" + request.Command, false))
+        if (!RunInRhino("_" + request.Command))
             web.Send(new NoticeMessage("warning", $"Couldn't start {request.Command}; finish the current command first."));
+    }
+
+    static bool RunInRhino(string script)
+    {
+        RhinoApp.SetFocusToMainWindow();
+        return RhinoApp.RunScript(script, false);
     }
 
     void MeshRoot(RhinoDoc doc, MeshRootRequest request)
@@ -1309,7 +1315,7 @@ public sealed class UiController : IDisposable
             return;
         }
         Selection.FrepSelection.SelectRoot(doc, root, add: false);
-        if (!RhinoApp.RunScript("_FrepMesh", false))
+        if (!RunInRhino("_FrepMesh"))
             web.Send(new NoticeMessage("warning", "Couldn't start FrepMesh; finish the current command first."));
     }
 
@@ -1317,7 +1323,7 @@ public sealed class UiController : IDisposable
     {
         var command = request.Action switch { "copy" => "CopyToClipboard", "cut" => "Cut", "paste" => "Paste", _ => null };
         if (command == null) throw new JsonException($"unknown clipboard action '{request.Action}'");
-        if (!RhinoApp.RunScript("_" + command, false))
+        if (!RunInRhino("_" + command))
             web.Send(new NoticeMessage("warning", $"Couldn't run {command}; finish the current command first."));
     }
 
