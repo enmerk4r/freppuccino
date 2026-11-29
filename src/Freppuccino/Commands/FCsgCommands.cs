@@ -43,26 +43,22 @@ public abstract class FCsgCommand : FrepNodeCommand
     {
         var k = new OptionDouble(lastK, 0, double.MaxValue);
         var operands = new List<FrepOperand>();
-        Result rc;
-        BeginPicking();
-        try
+        if (Op != FrepOp.Difference)
         {
-            if (Op == FrepOp.Difference)
-            {
-                rc = Pick(doc, "Base object or node", false, false, go => go.AddOptionDouble("Blend", ref k), operands);
-                if (rc == Result.Success)
-                    rc = Pick(doc, "Objects or nodes to subtract", true, false, go => go.AddOptionDouble("Blend", ref k), operands);
-            }
-            else
-            {
-                operands.AddRange(UiController.TakeSelectedNodes(doc).Select(FrepOperand.Node));
-                rc = operands.Count >= 2 && doc.Objects.GetSelectedObjects(false, false).All(o => !IsSdf(o))
-                    ? Result.Success
-                    : Pick(doc, "Objects or nodes to " + (Op == FrepOp.Union ? "union" : "intersect"), true, true,
-                        go => go.AddOptionDouble("Blend", ref k), operands);
-            }
+            var nodes = UiController.SelectedNodes(doc).Select(FrepOperand.Node).ToList();
+            var preselected = Selection.FrepSelection.Roots(doc)
+                .Concat(nodes.Count > 0 ? nodes : Selection.FrepSelection.Leaves(doc).Select(l => l.Root));
+            foreach (var o in preselected)
+                if (!operands.Contains(o)) operands.Add(o);
+            UiController.TakeSelectedNodes(doc);
         }
-        finally { EndPicking(); }
+        var rc = Result.Success;
+        if (Op == FrepOp.Difference || operands.Count < 2)
+        {
+            BeginPicking();
+            try { rc = FrepOperandPick.Run(doc, EnglishName, Op == FrepOp.Union ? "union" : "intersect", Op == FrepOp.Difference, k, operands); }
+            finally { EndPicking(); }
+        }
         if (rc != Result.Success) return rc;
 
         if (operands.Count < 2)

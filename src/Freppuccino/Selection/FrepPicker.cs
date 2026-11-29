@@ -23,21 +23,24 @@ namespace Freppuccino.Selection;
 ///                by several roots, where no root's surface is hit first): no pick, a message.
 /// The hit is decided on mouse-down (which is when Rhino's own pick has to be cancelled), the selection is made on
 /// mouse-up, after Rhino has finished with the click.
-public sealed class FrepPicker : MouseCallback
+public sealed partial class FrepPicker : MouseCallback
 {
     static FrepPicker? instance;
     static int sessions;
+    static Action<RhinoDoc, FrepOperand>? sessionPick;
 
     public static void Install() => instance ??= new FrepPicker { Enabled = true };
 
     /// While a session is open the picker also acts during a running command (FrepMesh's pick-blends prompt).
-    public static IDisposable BeginSession()
+    public static IDisposable BeginSession(Action<RhinoDoc, FrepOperand>? pick = null)
     {
         sessions++;
-        return new Session();
+        var session = new Session(sessionPick);
+        sessionPick = pick;
+        return session;
     }
 
-    sealed class Session : IDisposable
+    sealed class Session(Action<RhinoDoc, FrepOperand>? previous) : IDisposable
     {
         bool done;
         public void Dispose()
@@ -45,6 +48,7 @@ public sealed class FrepPicker : MouseCallback
             if (done) return;
             done = true;
             sessions--;
+            sessionPick = previous;
         }
     }
 
@@ -54,70 +58,235 @@ public sealed class FrepPicker : MouseCallback
     protected override void OnMouseDown(MouseCallbackEventArgs e)
     {
         pending = null;
+        CancelBand();
         if (e.MouseButton != MouseButton.Left || e.View is not { } view) return;
         var doc = view.Document;
         if (doc == null || !IsFrepView(view.ActiveViewport)) return;
         if (e.IsOverGumball() != Rhino.UI.Gumball.GumballMode.None) return;
         if (Command.InCommand() && sessions == 0) return;
-        if (e.CtrlKeyDown) return;
 
         var vp = view.ActiveViewport;
         var client = new Point2d(e.ViewportPoint.X, e.ViewportPoint.Y);
-        if (e.ShiftKeyDown && sessions == 0)
+        if (sessions > 0)
         {
-            // Leaf: the nearest control instance. A miss is left to Rhino (Shift+click = add to its selection).
-            var leaf = PickInstance(doc, vp, client, out var ambiguous);
-            if (leaf == null && !ambiguous) return;
-            e.Cancel = true;
-            pending = ambiguous ? new Pending(doc, null, null, true) : new Pending(doc, null, leaf, false);
+            SessionDown(e, view, client);
             return;
         }
+        if (e.CtrlKeyDown && e.ShiftKeyDown) return;
+        var mode = e.CtrlKeyDown ? PickMode.Remove : e.ShiftKeyDown ? PickMode.Leaf : PickMode.Root;
+        var hits = RhinoHits(view, e.ViewportPoint);
+        if (mode == PickMode.Remove) hits.AddRange(SelectedHits(view, e.ViewportPoint));
 
-        var hit = PickRoot(doc, vp, client);
-        if (hit == null)
+        // Leaf: the nearest control outline; shapes sharing it, or tied control volumes, all compete in the menu.
+        var leaves = new List<FrepInstance>();
+        if (mode == PickMode.Leaf)
+        {
+            var outline = PickOutline(doc, vp, client, rootsToo: false, out _, out var shared)?.Instance;
+            if (shared.Count > 1) leaves.AddRange(shared);
+            else if (outline != null) leaves.Add(outline);
+            else leaves.AddRange(PickInstanceTies(doc, vp, client));
+        }
+
+        var candidates = Candidates(view, e.ViewportPoint, mode, leaves, hits);
+        if (candidates.Count == 0 && mode == PickMode.Root)
         {
             // An exposed control (e.g. a cutter's face outside the result) selects the root it belongs to.
-            var inst = PickInstance(doc, vp, client, out var ambiguous);
-            if (inst != null) hit = inst.Root;
-            else if (ambiguous)
-            {
-                e.Cancel = true;
-                pending = new Pending(doc, null, null, true);
-                return;
-            }
+            var depth = 0.0;
+            candidates = [.. PickInstanceTies(doc, vp, client).Select(i => i.Root).Distinct().Select(r => RootCandidate(doc, r, depth++))];
         }
-        if (hit is not { } root)
+        // Rhino's own pick here would also reach control shapes (cutters, added shapes, carriers), which
+        // are not picked directly in a Freppuccino view. With those under the cursor, or any F-rep candidate, the click
+        // is decided here; otherwise it is Rhino's.
+        if (candidates.All(c => c.IsRhino) && hits.All(h => Ordinary(h.Object)))
         {
-            // Rhino deselects its own objects on an empty click, but node roots aren't Rhino objects. (Not in a session:
-            // there an empty click goes to the running command.)
-            if (sessions == 0) UiController_ClearNodes(doc);
+            // Rhino deselects its own objects on an empty click, but node roots aren't Rhino objects.
+            if (candidates.Count == 0 && mode == PickMode.Root) UiController_ClearNodes(doc);
             return;
         }
         e.Cancel = true;
-        pending = new Pending(doc, root, null, false);
+        if (candidates.Count == 0)
+        {
+            // Only control shapes under the cursor: nothing to pick, but a drag here is a window or crossing.
+            band = new Band { View = view, Start = e.ViewportPoint, End = e.ViewportPoint, Mode = mode, Enabled = true };
+            BandHooks(true);
+            return;
+        }
+        pending = new Pending(doc, candidates.Count == 1 ? [candidates[0]] : candidates, mode, At: view.ClientToScreen(e.ViewportPoint));
     }
 
-    sealed record Pending(RhinoDoc Doc, FrepOperand? Root, FrepInstance? Leaf, bool Ambiguous);
+    /// In a selection session (a command asking for blends) clicks pick roots and accumulate.
+    void SessionDown(MouseCallbackEventArgs e, RhinoView view, Point2d client)
+    {
+        var doc = view.Document;
+        var vp = view.ActiveViewport;
+        var tied = RootTies(doc, vp, client);
+        if (tied.Count > 1)
+        {
+            e.Cancel = true;
+            var order = 0.0;
+            pending = new Pending(doc, [.. tied.Select(r => RootCandidate(doc, r, order++))], PickMode.Root, SessionMenu: true, At: view.ClientToScreen(e.ViewportPoint));
+            return;
+        }
+        var hit = PickOutline(doc, vp, client, rootsToo: true, out _, out _)?.Root ?? PickRoot(doc, vp, client);
+        if (hit == null && !RhinoUnder(view, e.ViewportPoint))
+        {
+            var roots = PickInstanceTies(doc, vp, client).Select(i => i.Root).Distinct().ToList();
+            if (roots.Count == 1) hit = roots[0];
+            else if (roots.Count > 1)
+            {
+                e.Cancel = true;
+                var depth = 0.0;
+                pending = new Pending(doc, [.. roots.Select(r => RootCandidate(doc, r, depth++))], PickMode.Root, SessionMenu: true, At: view.ClientToScreen(e.ViewportPoint));
+                return;
+            }
+        }
+        if (hit is not { } root) return;
+        e.Cancel = true;
+        pending = new Pending(doc, [], PickMode.Root, Session: root);
+    }
+
+    static List<FrepOperand> RootTies(RhinoDoc doc, RhinoViewport vp, Point2d client)
+    {
+        var scene = FrepScene.Get(doc);
+        if (scene.Program == null) return [];
+        var ray = Ray(vp, client);
+        var fields = RootFields(scene);
+        var surface = new List<(FrepOperand Root, double T)>();
+        foreach (var (root, field, box) in fields)
+            if (March(field, box, ray) is { } t) surface.Add((root, t));
+        if (surface.Count > 0)
+        {
+            var best = surface.Min(h => h.T);
+            double tol = 4 * (ray.EpsConst + ray.EpsSlope * best);
+            return [.. surface.Where(h => h.T - best <= tol).OrderBy(h => h.T).Select(h => h.Root).Distinct()];
+        }
+        var outlines = new List<(FrepOperand Root, double Px)>();
+        var radii = Radii.Where(r => r <= RootOutlinePixels).ToArray();
+        var rings = radii.Select(r => Ring.Select(d => Ray(vp, client + d * r)).Prepend(ray).ToArray()).ToArray();
+        foreach (var (root, field, box) in fields)
+            for (int i = 0; i < radii.Length; i++)
+                if (OutlineHit(field, box, rings[i]) != null)
+                {
+                    outlines.Add((root, radii[i]));
+                    break;
+                }
+        foreach (var (inst, curves) in ControlOutlines.Pickable(doc, vp))
+            if (ScreenDistance(curves, vp, client) is var px && px <= RootOutlinePixels) outlines.Add((inst.Root, px));
+        if (outlines.Count == 0) return [];
+        var nearest = outlines.Min(h => h.Px);
+        return [.. outlines.Where(h => h.Px - nearest <= SamePixels).OrderBy(h => h.Px).Select(h => h.Root).Distinct()];
+    }
+
+    sealed record Pending(RhinoDoc Doc, List<Candidate> Choices, PickMode Mode, bool Ambiguous = false, FrepOperand? Session = null, System.Drawing.Point At = default, bool SessionMenu = false);
     Pending? pending;
+    Band? band;
+
+    /// Esc, another button or a new press abandons a drag: the rectangle goes, the selection stays as it was.
+    void CancelBand()
+    {
+        if (band is not { } b) return;
+        band = null;
+        BandHooks(false);
+        b.Enabled = false;
+        b.View.Redraw();
+    }
+
+    /// While a drag is in progress only: Esc (Rhino's own keyboard event), Rhino losing focus, or the view or document
+    /// going away end it, so a lost mouse-up can't finish it later.
+    void BandHooks(bool on)
+    {
+        if (on)
+        {
+            RhinoApp.KeyboardEvent += EscapeCancelsBand;
+            RhinoView.Destroy += BandViewGone;
+            RhinoDoc.CloseDocument += BandDocGone;
+            if (RhinoEtoApp.MainWindow is { } w) w.LostFocus += BandFocusLost;
+            return;
+        }
+        RhinoApp.KeyboardEvent -= EscapeCancelsBand;
+        RhinoView.Destroy -= BandViewGone;
+        RhinoDoc.CloseDocument -= BandDocGone;
+        if (RhinoEtoApp.MainWindow is { } m) m.LostFocus -= BandFocusLost;
+    }
+
+    void EscapeCancelsBand(int key)
+    {
+        if (key == 27) CancelBand();
+    }
+
+    void BandViewGone(object? sender, ViewEventArgs e) => CancelBand();
+
+    void BandDocGone(object? sender, DocumentEventArgs e) => CancelBand();
+
+    void BandFocusLost(object? sender, EventArgs e) => CancelBand();
+
+    protected override void OnMouseMove(MouseCallbackEventArgs e)
+    {
+        if (band is not { } b) return;
+        b.End = e.ViewportPoint;
+        b.View.Redraw();
+    }
 
     protected override void OnMouseUp(MouseCallbackEventArgs e)
     {
-        if (pending is not { } p || e.MouseButton != MouseButton.Left) return;
+        if (e.MouseButton != MouseButton.Left) return;
+        if (band is { } b)
+        {
+            band = null;
+            e.Cancel = true;
+            try
+            {
+                b.End = e.ViewportPoint;
+                b.Finish();
+            }
+            finally
+            {
+                BandHooks(false);
+            }
+            Picked?.Invoke(b.View.Document);
+            return;
+        }
+        if (pending is not { } p) return;
         pending = null;
         e.Cancel = true;
         if (p.Ambiguous)
         {
-            RhinoApp.WriteLine("Freppuccino: several shapes coincide there (a shape shared by several blends); select it in the F-rep panel.");
+            RhinoApp.WriteLine("Freppuccino: several shapes share that outline. Select the one you want in the Freppuccino panel's tree.");
             return;
         }
-        if (p.Leaf != null) FrepSelection.SelectLeaf(p.Doc, p.Leaf, add: false);
-        else if (p.Root is { } r)
+        if (p.Session is { } r)
         {
             // In a selection session clicks accumulate (a second click on a chosen blend unchooses it).
-            if (sessions > 0 && FrepSelection.Roots(p.Doc).Contains(r)) FrepSelection.DeselectRoot(p.Doc, r);
-            else FrepSelection.SelectRoot(p.Doc, r, add: sessions > 0);
+            SessionPick(p.Doc, r);
+            return;
         }
-        Picked?.Invoke(p.Doc);
+        if (p.SessionMenu)
+        {
+            Ui.PickMenuForm.Show(p.Doc, p.At, p.Choices, c =>
+            {
+                if (c.Root is { } chosen) SessionPick(p.Doc, chosen);
+            });
+            return;
+        }
+        if (p.Choices.Count == 1)
+        {
+            Apply(p.Doc, p.Choices[0], p.Mode);
+            Picked?.Invoke(p.Doc);
+            return;
+        }
+        Ui.PickMenuForm.Show(p.Doc, p.At, p.Choices, c =>
+        {
+            Apply(p.Doc, c, p.Mode);
+            Picked?.Invoke(p.Doc);
+        });
+    }
+
+    static void SessionPick(RhinoDoc doc, FrepOperand root)
+    {
+        if (sessionPick is { } pick) pick(doc, root);
+        else if (FrepSelection.Roots(doc).Contains(root)) FrepSelection.DeselectRoot(doc, root);
+        else FrepSelection.SelectRoot(doc, root, add: true);
+        Picked?.Invoke(doc);
     }
 
     // Per scene snapshot: one single-primitive field per control instance (its canonical leaf under T × P).
@@ -147,31 +316,128 @@ public sealed class FrepPicker : MouseCallback
     /// that aren't the same shape at the same place (coincident shapes from different roots): no pick then.
     public static FrepInstance? PickInstance(RhinoDoc doc, RhinoViewport vp, Point2d client, out bool ambiguous)
     {
-        ambiguous = false;
+        var ties = PickInstanceTies(doc, vp, client);
+        ambiguous = ties.Count > 1;
+        return ties.Count == 1 ? ties[0] : null;
+    }
+
+    /// The nearest control volumes under the cursor, one per distinct (root, object, placement) tied at that depth.
+    public static List<FrepInstance> PickInstanceTies(RhinoDoc doc, RhinoViewport vp, Point2d client)
+    {
         var scene = FrepScene.Get(doc);
         var ray = Ray(vp, client);
         var hits = new List<(FrepInstance Inst, double T)>();
+        var hidden = ControlOutlines.HiddenObjects(doc);
         foreach (var (inst, field, box) in InstanceFields(scene))
         {
-            if (doc.Objects.FindId(inst.Object) is not { IsLocked: false, IsHidden: false }) continue;
+            if (doc.Objects.FindId(inst.Object) is not { IsLocked: false, IsHidden: false } || hidden.Contains(inst.Object)) continue;
             if (March(field, box, ray) is { } t) hits.Add((inst, t));
         }
-        if (hits.Count == 0) return null;
+        if (hits.Count == 0) return [];
         hits.Sort((a, b) => a.T.CompareTo(b.T));
         var best = hits[0];
         double tieTol = 4 * (ray.EpsConst + ray.EpsSlope * best.T);
-        var tied = hits.Where(h => h.T - best.T <= tieTol).ToList();
         // A click resolves the actual root (and instance): equal-depth hits from different roots, objects or transforms
-        // are ambiguous, even for one shared shape at one place (agreed rule, #118). Within a root, instances are
-        // already deduplicated by (object, T).
-        if (tied.Any(h => h.Inst.Root != best.Inst.Root || h.Inst.Object != best.Inst.Object || !FrepInstances.Same(h.Inst.T, best.Inst.T)))
-        {
-            ambiguous = true;
-            return null;
-        }
-        return best.Inst;
+        // are distinct candidates, even for one shared shape at one place (agreed rule, #118). Within a root, instances
+        // are already deduplicated by (object, T).
+        var ties = new List<FrepInstance>();
+        foreach (var h in hits.Where(h => h.T - best.T <= tieTol))
+            if (!ties.Any(i => i.Root == h.Inst.Root && i.Object == h.Inst.Object && FrepInstances.Same(i.T, h.Inst.T))) ties.Add(h.Inst);
+        return ties;
     }
 
+
+    const double OutlinePixels = 8, RootOutlinePixels = 4, SamePixels = 1.5;
+    static readonly double[] Radii = [2, 4, 8];
+    static readonly Vector2d[] Ring = [.. Enumerable.Range(0, 8).Select(i => new Vector2d(Math.Cos(i * Math.PI / 4), Math.Sin(i * Math.PI / 4)))];
+
+    public static (FrepOperand? Root, FrepInstance? Instance)? PickOutline(RhinoDoc doc, RhinoViewport vp, Point2d client, bool rootsToo, out bool ambiguous, out List<FrepInstance> shared)
+    {
+        ambiguous = false;
+        shared = [];
+        var scene = FrepScene.Get(doc);
+        double limit = rootsToo ? RootOutlinePixels : OutlinePixels;
+        var hits = new List<(FrepOperand Root, FrepInstance? Inst, Curve[] Curves, double Px)>();
+        foreach (var (inst, curves) in ControlOutlines.Pickable(doc, vp))
+            if (ScreenDistance(curves, vp, client) is var px && px <= limit) hits.Add((inst.Root, inst, curves, px));
+        if (rootsToo && scene.Program != null)
+        {
+            var centre = Ray(vp, client);
+            var radii = Radii.Where(r => r <= limit).ToArray();
+            var rings = radii.Select(r => Ring.Select(d => Ray(vp, client + d * r)).Prepend(centre).ToArray()).ToArray();
+            foreach (var (root, field, box) in RootFields(scene))
+                for (int i = 0; i < radii.Length; i++)
+                    if (OutlineHit(field, box, rings[i]) != null)
+                    {
+                        hits.Add((root, null, [], radii[i]));
+                        break;
+                    }
+        }
+        if (hits.Count == 0) return null;
+
+        FrepOperand? frontRoot = rootsToo ? PickRoot(doc, vp, client) : null;
+        FrepInstance? frontInst = rootsToo ? null : PickInstance(doc, vp, client, out _);
+        bool Front((FrepOperand Root, FrepInstance? Inst, Curve[] Curves, double Px) h) => rootsToo
+            ? h.Root == frontRoot
+            : frontInst != null && h.Inst != null && h.Inst.SamePath(frontInst);
+        var best = hits.OrderBy(Front).ThenBy(h => h.Px).First();
+        if (rootsToo) return (best.Root, null);
+
+        var chosen = best.Inst!;
+        var probes = Radii.Where(r => r > 2).SelectMany(r => Ring.Select(d => client + d * r)).Prepend(client).ToArray();
+        var same = hits.Where(h => h.Inst != null && !h.Inst.SamePath(chosen) && Front(h) == Front(best) && h.Px - best.Px <= SamePixels &&
+            probes.All(q => Math.Abs(ScreenDistance(h.Curves, vp, q) - ScreenDistance(best.Curves, vp, q)) <= SamePixels)).ToList();
+        if (same.Count == 0) return (null, chosen);
+        var order = hits.Select(h => h.Inst).ToList();
+        shared = [.. same.Select(h => h.Inst!).Append(chosen).OrderBy(order.IndexOf)];
+        ambiguous = true;
+        return null;
+    }
+
+    static readonly ConditionalWeakTable<Curve, Point3d[]> polylines = new();
+
+    static double ScreenDistance(Curve[] curves, RhinoViewport vp, Point2d client)
+    {
+        double best = double.PositiveInfinity;
+        foreach (var c in curves)
+        {
+            var pts = polylines.GetValue(c, k => k.TryGetPolyline(out var pl) ? [.. pl]
+                : k.ToPolyline(0, 0, Math.PI / 90, 0, 0, 0, 0, 0, true)?.ToPolyline() is { } q ? [.. q] : []);
+            Point2d? prev = null;
+            foreach (var p in pts)
+            {
+                var s = vp.WorldToClient(p);
+                if (prev is { } a)
+                {
+                    var ab = s - a;
+                    double len2 = ab.X * ab.X + ab.Y * ab.Y;
+                    double u = len2 > 0 ? Math.Clamp(((client.X - a.X) * ab.X + (client.Y - a.Y) * ab.Y) / len2, 0, 1) : 0;
+                    best = Math.Min(best, client.DistanceTo(a + ab * u));
+                }
+                prev = s;
+            }
+        }
+        return best;
+    }
+
+    static double? OutlineHit(FrepField f, (V3 Min, V3 Max) box, PickRay[] rays)
+    {
+        double? nearest = null;
+        bool missed = false;
+        foreach (var r in rays)
+            if (March(f, box, r) is { } t) nearest = Math.Min(nearest ?? t, t);
+            else missed = true;
+        return missed ? nearest : null;
+    }
+
+    static bool RhinoUnder(RhinoView view, System.Drawing.Point at)
+    {
+        using var pick = new Rhino.Input.Custom.PickContext { View = view, PickStyle = Rhino.Input.Custom.PickStyle.PointPick };
+        pick.SetPickTransform(view.ActiveViewport.GetPickTransform(at));
+        pick.UpdateClippingPlanes();
+        return view.Document.Objects.PickObjects(pick).Any(r => r.Object() is { } o && o is not FrepCarrier &&
+            !ControlOutlines.IsControl(o));
+    }
 
     static void UiController_ClearNodes(RhinoDoc doc) => Ui.UiController.SetSelectedNodes(doc, []);
 

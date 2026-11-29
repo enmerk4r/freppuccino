@@ -4,6 +4,7 @@ using Freppuccino.Ai;
 using Freppuccino.Commands;
 using Freppuccino.Csg;
 using Freppuccino.Display;
+using Freppuccino.Gpu;
 using Freppuccino.Sdf;
 using Rhino;
 using Rhino.Commands;
@@ -35,6 +36,7 @@ public sealed class UiController : IDisposable
     /// Replace the panel selection with one operation node and show the gumball on its leaves.
     public static void SelectNode(RhinoDoc doc, int id)
     {
+        using var scope = Selection.FrepSelection.Explicit();
         doc.Objects.UnselectAll();
         ClearNodes(doc);
         NodesOf(doc).Add(id);
@@ -99,7 +101,59 @@ public sealed class UiController : IDisposable
         RhinoApp.Idle += OnIdle;
         RhinoApp.EscapeKeyPressed += OnEscape;
         Command.BeginCommand += OnBeginCommand;
+        ShaderBuilds.Changed += OnShaderBuilds;
+        FrepDisplaySettings.Changed += OnDisplayChanged;
+        TabRequested += OnTabRequested;
     }
+
+    static string? pendingTab;
+    static event Action<string>? TabRequested;
+
+    public static void ShowTab(string tab)
+    {
+        pendingTab = tab;
+        TabRequested?.Invoke(tab);
+    }
+
+    void OnTabRequested(string tab) => web.Send(new ShowTabMessage(tab));
+
+    void OnDisplayChanged()
+    {
+        if (RhinoDoc.ActiveDoc is { } doc) web.Send(new SettingsMessage(Settings(doc)));
+    }
+
+    static UiSettings Settings(RhinoDoc doc) => new(doc.ModelUnitSystem.ToString(), new DisplayInfo(
+        FrepDisplaySettings.Cutters.ToString(), FrepDisplaySettings.OtherShapes.ToString(),
+        FrepDisplaySettings.Geometry.ToString(), FrepDisplaySettings.HiddenLines.ToString()));
+
+    void SetDisplay(SetDisplayRequest request)
+    {
+        static T? Parse<T>(string? s) where T : struct, Enum =>
+            s == null ? null : Enum.TryParse<T>(s, out var v) && Enum.IsDefined(v) ? v : throw new JsonException($"unknown display value '{s}'");
+        if (Parse<ShapeDisplay>(request.Cutters) is { } c) FrepDisplaySettings.Cutters = c;
+        if (Parse<ShapeDisplay>(request.OtherShapes) is { } o) FrepDisplaySettings.OtherShapes = o;
+        if (Parse<HiddenLineDisplay>(request.HiddenLines) is { } h) FrepDisplaySettings.HiddenLines = h;
+        if (Parse<GeometryDisplay>(request.Geometry) is { } g)
+        {
+            bool applied;
+            try
+            {
+                FrepDisplaySettings.Geometry = g;
+                applied = FrepDisplaySettings.Geometry == g;
+            }
+            catch (Exception)
+            {
+                applied = false;
+            }
+            if (!applied)
+            {
+                web.Send(new NoticeMessage("warning", "Couldn't apply that display setting."));
+                OnDisplayChanged();
+            }
+        }
+    }
+
+    void OnShaderBuilds() => web.Send(new CompilingMessage(ShaderBuilds.Active));
 
     public void Dispose()
     {
@@ -113,6 +167,9 @@ public sealed class UiController : IDisposable
         RhinoDoc.ReplaceRhinoObject -= OnReplaceObject;
         RhinoDoc.ModifyObjectAttributes -= OnModifyAttributes;
         FrepTrees.Changed -= OnTreeChanged;
+        ShaderBuilds.Changed -= OnShaderBuilds;
+        FrepDisplaySettings.Changed -= OnDisplayChanged;
+        TabRequested -= OnTabRequested;
         NodeSelectionChanged -= OnNodeSelectionChanged;
         RhinoApp.Idle -= OnIdle;
         RhinoApp.EscapeKeyPressed -= OnEscape;
@@ -234,7 +291,7 @@ public sealed class UiController : IDisposable
         sceneDirty = selectionDirty = false;
         sentFrepMode = FrepMode(doc);
         var theme = Rhino.Runtime.HostUtils.RunningInDarkMode ? "dark" : "light";
-        web.Send(new StateMessage(BuildScene(doc), SelectedIds(doc), new UiSettings(doc.ModelUnitSystem.ToString()), theme, sentFrepMode));
+        web.Send(new StateMessage(BuildScene(doc), SelectedIds(doc), Settings(doc), theme, sentFrepMode, doc.RuntimeSerialNumber.ToString()));
     }
 
     static string NodeKey(int id) => FrepTree.NodeName(id);
@@ -258,6 +315,7 @@ public sealed class UiController : IDisposable
 
     static string ToKind(FrepOp op) => op switch
     {
+        FrepOp.Group => OperationKind.Group,
         FrepOp.Union => OperationKind.Union,
         FrepOp.Intersect => OperationKind.Intersect,
         FrepOp.Difference => OperationKind.Subtract,
@@ -267,6 +325,16 @@ public sealed class UiController : IDisposable
         FrepOp.Blend => OperationKind.Blend,
         FrepOp.Offset => OperationKind.Offset,
         _ => throw new ArgumentOutOfRangeException(nameof(op)),
+    };
+
+    static string ModeKey(Csg.FrepMode m) => m switch { Csg.FrepMode.Subtract => RowMode.Subtract, Csg.FrepMode.Intersect => RowMode.Intersect, _ => RowMode.Add };
+
+    static Csg.FrepMode? ParseMode(string mode) => mode switch
+    {
+        RowMode.Add => Csg.FrepMode.Add,
+        RowMode.Subtract => Csg.FrepMode.Subtract,
+        RowMode.Intersect => Csg.FrepMode.Intersect,
+        _ => null,
     };
 
     static FrepOp? ParseKind(string kind) => kind switch
@@ -283,6 +351,7 @@ public sealed class UiController : IDisposable
     {
         var tree = FrepTrees.Get(doc);
         var built = new Dictionary<int, SceneNode>();
+        var memo = new Dictionary<int, List<Transform>>();
 
         SceneNode Node(FrepNode n)
         {
@@ -295,14 +364,16 @@ public sealed class UiController : IDisposable
                 var names = n.Op.ParamNames();
                 bool refOk = doc.Objects.FindId(n.Ref) is { IsDeleted: false } r && FrepRefs.Fits(n.Op, r.Geometry);
                 return built[n.Id] = new SceneNode(
-                    Id: NodeKey(n.Id), Kind: SceneNodeKind.Operation, Name: n.Name, Visible: !n.Hidden, Locked: false,
+                    Id: NodeKey(n.Id), Kind: SceneNodeKind.Operation, Name: n.Label ?? $"{n.Op} {n.Id}", Visible: !n.Hidden, Locked: false,
                     Op: ToKind(n.Op), Params: names.Select((name, i) => (name, i)).ToDictionary(x => x.name, x => n.Param(x.i)),
                     K: null,
                     Children: children, Ref: ObjectKey(n.Ref), RefMissing: refOk ? null : true);
             }
             return built[n.Id] = new SceneNode(
-                Id: NodeKey(n.Id), Kind: SceneNodeKind.Operation, Name: n.Name, Visible: !n.Hidden, Locked: false,
-                Op: ToKind(n.Op), K: n.K, Children: children);
+                Id: NodeKey(n.Id), Kind: SceneNodeKind.Operation, Name: n.Label ?? (n.IsGroup ? $"Group {n.Id}" : $"{n.Op} {n.Id}"), Visible: !n.Hidden, Locked: false,
+                Op: ToKind(n.Op), K: n.K, Children: children,
+                Placement: n.IsGroup ? PlacementKey(Placements(tree, n.Id, memo)) : null,
+                Modes: n.IsGroup ? [.. Enumerable.Range(0, n.Operands.Length).Select(i => ModeKey(n.ModeAt(i)))] : null);
         }
 
         var roots = tree.Nodes.Where(n => !tree.IsReferenced(FrepOperand.Node(n.Id))).Select(Node).ToList();
@@ -322,6 +393,47 @@ public sealed class UiController : IDisposable
         }
         return roots;
     }
+
+    static readonly Dictionary<string, string> PrimitiveLabels = new()
+    {
+        ["sdBox"] = "Box", ["sdSphere"] = "Sphere", ["sdCappedCylinder"] = "Cylinder", ["sdCappedCone"] = "Cone",
+        ["sdPyramid"] = "Pyramid", ["sdEllipsoid"] = "Ellipsoid", ["sdTorus"] = "Torus", ["sdUser"] = "Function",
+    };
+
+    static readonly Dictionary<string, string> OperationLabels = new()
+    {
+        [OperationKind.Group] = "Group",
+        [OperationKind.Twist] = "Twist", [OperationKind.Bend] = "Bend", [OperationKind.Repeat] = "Repeat",
+        [OperationKind.Blend] = "Blend", [OperationKind.Offset] = "Offset",
+    };
+
+    static string TypeLabel(SceneNode n) => n.Kind == SceneNodeKind.Operation
+        ? n.Op is { } op && OperationLabels.TryGetValue(op, out var o) ? o : "Operation"
+        : n.SdfType is { } t ? PrimitiveLabels.TryGetValue(t, out var p) ? p : t : "Primitive";
+
+    /// What the panel's tree shows for each node, as (label, type): the Rhino name if set, else "Sphere 1", "Union 2", ...
+    /// in tree order (the same numbering as the panel's labelNodes). Keyed by node name ("N3") or object id.
+    public static Dictionary<string, (string Label, string Type)> TreeLabels(RhinoDoc doc)
+    {
+        var labels = new Dictionary<string, (string, string)>();
+        var counters = new Dictionary<string, int>();
+        void Walk(IEnumerable<SceneNode> nodes)
+        {
+            foreach (var n in nodes)
+            {
+                string type = TypeLabel(n);
+                string stem = n.Kind == SceneNodeKind.Primitive && n.Custom == true ? $"Custom {type}-based FRep" : type;
+                int i = counters.GetValueOrDefault(stem) + 1;
+                counters[stem] = i;
+                labels[n.Id] = (n.Name ?? $"{stem} {i}", type);
+                if (n.Children != null) Walk(n.Children);
+            }
+        }
+        Walk(BuildScene(doc));
+        return labels;
+    }
+
+    public static string TreeKey(FrepOperand o) => o.IsNode ? NodeKey(o.NodeId) : ObjectKey(o.ObjectId);
 
     static SceneNode Missing(string id) =>
         new(id, SceneNodeKind.Primitive, "(deleted)", Visible: false, Locked: false, Missing: true);
@@ -429,9 +541,17 @@ public sealed class UiController : IDisposable
             {
                 case "ready":
                     SendState(doc);
+                    OnShaderBuilds();
+                    if (pendingTab is { } tab) web.Send(new ShowTabMessage(tab));
+                    break;
+                case "tabShown":
+                    pendingTab = null;
+                    break;
+                case "setDisplay":
+                    SetDisplay(Parse<SetDisplayRequest>(message));
                     break;
                 case "select":
-                    Select(doc, Parse<SelectRequest>(message));
+                    using (Selection.FrepSelection.Explicit()) Select(doc, Parse<SelectRequest>(message));
                     break;
                 case "setVisible":
                     SetVisible(doc, Parse<SetVisibleRequest>(message));
@@ -466,6 +586,30 @@ public sealed class UiController : IDisposable
                 case "deleteNodes":
                     DeleteNodes(doc, Parse<DeleteNodesRequest>(message));
                     break;
+                case "moveNode":
+                    MoveNode(doc, Parse<MoveNodeRequest>(message));
+                    break;
+                case "rename":
+                    Rename(doc, Parse<RenameRequest>(message));
+                    break;
+                case "newGroup":
+                    NewGroup(doc, Parse<NewGroupRequest>(message));
+                    break;
+                case "makeBase":
+                    MakeBase(doc, Parse<MakeBaseRequest>(message));
+                    break;
+                case "duplicate":
+                    Duplicate(doc, Parse<DuplicateRequest>(message));
+                    break;
+                case "clipboard":
+                    Clipboard(Parse<ClipboardRequest>(message));
+                    break;
+                case "meshRoot":
+                    MeshRoot(doc, Parse<MeshRootRequest>(message));
+                    break;
+                case "setModes":
+                    SetModes(doc, Parse<SetModesRequest>(message));
+                    break;
                 case "aiTool":
                     RunAiTool(doc, Parse<AiToolRequest>(message));
                     break;
@@ -491,6 +635,11 @@ public sealed class UiController : IDisposable
         var tree = FrepTrees.Get(doc);
         var nodeIds = Nodes(tree, request.Ids).ToList();
 
+        if (FrepOperandPick.Active is { } pick)
+        {
+            pick.PostPanel(request.Ids);
+            return;
+        }
         // While FUnion/FIntersect/FDifference wait for operands, a node click feeds the command (like typing "N3").
         if (FrepNodeCommand.Picking)
         {
@@ -600,6 +749,14 @@ public sealed class UiController : IDisposable
             return;
         }
 
+        if (!Scene.FrepPrimitives.PlaceBrep(doc, id, brep))
+        {
+            brep.Dispose();
+            if (!request.Preview) web.Send(new NoticeMessage("warning", "Couldn't place the primitive in its group."));
+            if (!request.Preview) EndParamGesture(doc);
+            return;
+        }
+
         if (request.Preview)
         {
             if (paramEdit == null)
@@ -642,7 +799,11 @@ public sealed class UiController : IDisposable
             bool selected = obj.IsSelected(false) != 0;
             bool ok = doc.Objects.ModifyAttributes(obj, attrs, true) && doc.Objects.Replace(obj.Id, brep);
             if (!ok) brep.Dispose();
-            else if (selected) doc.Objects.Select(obj.Id);
+            else if (selected)
+            {
+                using var scope = Selection.FrepSelection.Explicit();
+                doc.Objects.Select(obj.Id);
+            }
         }
         finally
         {
@@ -697,11 +858,9 @@ public sealed class UiController : IDisposable
         var tree0 = FrepTrees.Get(doc);
         var operands = request.Operands.Select(k => ParseOperand(tree0, k)).OfType<FrepOperand>().Distinct().ToList();
         bool topLevel = operands.Count >= 2 && !operands.Any(tree0.IsReferenced);
-        if (!topLevel || (op == FrepOp.Difference && operands.Count != 2))
+        if (!topLevel)
         {
-            web.Send(new NoticeMessage("warning", op == FrepOp.Difference
-                ? "Subtract takes exactly two top-level nodes."
-                : "Select two or more top-level nodes."));
+            web.Send(new NoticeMessage("warning", "Select two or more top-level nodes."));
             return;
         }
         var (tree, node) = tree0.Add(op, Math.Max(0, request.K), operands);
@@ -728,7 +887,7 @@ public sealed class UiController : IDisposable
     {
         var tree = FrepTrees.Get(doc);
         if (!TryNode(tree, request.Id, out var id) || tree.Find(id) is not { } node) return;
-        if (node.Op is not (FrepOp.Union or FrepOp.Intersect or FrepOp.Difference)) return;
+        if (!node.IsGroup) return;
         var (next, offset) = tree.WrapOver(FrepOp.Offset, 0, id);
         FrepTrees.Set(doc, next, "Offset");
         doc.Objects.UnselectAll();
@@ -756,12 +915,34 @@ public sealed class UiController : IDisposable
             if (!request.Preview) FrepTrees.Commit(doc);
             return;
         }
-        if (ParseKind(request.Op) is not { } op) throw new JsonException($"unknown op '{request.Op}'");
-        if (node.Op.IsWarp()) return;
-        if (op == FrepOp.Difference && node.Op != FrepOp.Difference && node.Operands.Length != 2) return;
+        if (!node.IsGroup) return;
+        var next = request.Op == OperationKind.Group ? tree.WithK(id, k)
+            : ParseKind(request.Op) is { } op ? tree.WithOp(id, op, k)
+            : throw new JsonException($"unknown op '{request.Op}'");
         // Previews apply live; the final message records the whole gesture as one undo step.
-        if (node.Op != op || node.K != k) FrepTrees.Preview(doc, tree.WithOp(id, op, k), $"Edit {node.Name}");
+        if (!next.Find(id)!.Equals(node)) FrepTrees.Preview(doc, next, $"Edit {node.Name}");
         if (!request.Preview) FrepTrees.Commit(doc);
+    }
+
+    void SetModes(RhinoDoc doc, SetModesRequest request)
+    {
+        var tree = FrepTrees.Get(doc);
+        var rows = new List<(int, FrepOperand, Csg.FrepMode)>();
+        foreach (var r in request.Rows)
+        {
+            if (!TryNode(tree, r.Parent, out var parent) || ParseOperand(tree, r.Child) is not { } child || ParseMode(r.Mode) is not { } mode)
+                throw new JsonException($"bad mode row {r.Parent} / {r.Child} / {r.Mode}");
+            rows.Add((parent, child, mode));
+        }
+        FrepTree next;
+        try { next = tree.WithModes(rows); }
+        catch (ArgumentException ex)
+        {
+            web.Send(new NoticeMessage("warning", ex.Message));
+            return;
+        }
+        if (!next.Nodes.SequenceEqual(tree.Nodes)) FrepTrees.Set(doc, next, rows.Count == 1 ? "Set mode" : "Set modes");
+        doc.Views.Redraw();
     }
 
     static void SetNodeParam(RhinoDoc doc, SetNodeParamRequest request)
@@ -832,6 +1013,180 @@ public sealed class UiController : IDisposable
         doc.Objects.ModifyAttributes(obj, attributes, true);
         if (record != 0) doc.EndUndoRecord(record);
         doc.Views.Redraw();
+    }
+
+    void MoveNode(RhinoDoc doc, MoveNodeRequest request)
+    {
+        var tree = FrepTrees.Get(doc);
+        if (ParseOperand(tree, request.Id) is not { } item) return;
+        int? from = request.From is { } f ? TryNode(tree, f, out var fid) ? fid : throw new JsonException($"unknown node '{f}'") : null;
+        int? to = request.To is { } t ? TryNode(tree, t, out var tid) ? tid : throw new JsonException($"unknown node '{t}'") : null;
+        if (from == null && to == null) return;
+        if (to is { } target && !tree.Find(target)!.IsGroup)
+        {
+            web.Send(new NoticeMessage("warning", "Drop onto a group."));
+            return;
+        }
+        var placed = Placements(tree, from);
+        if (placed.Count != 1 || Placements(tree, to) is not [var there])
+        {
+            web.Send(new NoticeMessage("warning", "Can't move it there: a parent is reached with different placements, so it would shift in the model."));
+            return;
+        }
+        Transform? relative = null;
+        if (!Selection.FrepInstances.Same(placed[0], there))
+        {
+            bool shared = tree.Nodes.Count(n => n.Operands.Contains(item)) > (from == null ? 0 : 1);
+            if (shared || !there.TryGetInverse(out var inverse) || !Scene.Placement.IsUsable(inverse * placed[0]))
+            {
+                web.Send(new NoticeMessage("warning", "Can't move it there: the new parent is placed differently, so it would shift in the model."));
+                return;
+            }
+            relative = inverse * placed[0];
+        }
+        FrepTree next;
+        try
+        {
+            next = from is { } source ? tree.MoveOut(item, source, to, request.Index) : tree.Move(item, null, to, request.Index);
+            if (relative is { } r && item.IsNode && next.Find(item.NodeId) is { } moved) next = next.WithM(item.NodeId, r * moved.M);
+        }
+        catch (ArgumentException ex)
+        {
+            web.Send(new NoticeMessage("warning", ex.Message));
+            return;
+        }
+        ObjectAttributes? attributes = null;
+        if (relative is { } rel && !item.IsNode)
+        {
+            if (doc.Objects.FindId(item.ObjectId) is not { IsDeleted: false } obj) return;
+            attributes = obj.Attributes.Duplicate();
+            if (!SdfTransforms.TryApply(attributes, rel, out var reason))
+            {
+                web.Send(new NoticeMessage("warning", $"Can't move it there: {reason}."));
+                return;
+            }
+        }
+        if (ReferenceEquals(next, tree)) return;
+        uint record = doc.UndoRecordingIsActive ? 0 : doc.BeginUndoRecord("Move in tree");
+        try
+        {
+            if (attributes != null) doc.Objects.ModifyAttributes(item.ObjectId, attributes, true);
+            FrepTrees.Set(doc, next, "Move in tree");
+        }
+        finally { if (record != 0) doc.EndUndoRecord(record); }
+        doc.Views.Redraw();
+    }
+
+    void Rename(RhinoDoc doc, RenameRequest request)
+    {
+        var tree = FrepTrees.Get(doc);
+        var name = request.Name.Trim();
+        if (TryNode(tree, request.Id, out var n))
+        {
+            var next = tree.WithLabel(n, name);
+            if (!next.Find(n)!.Equals(tree.Find(n))) FrepTrees.Set(doc, next, "Rename");
+            return;
+        }
+        if (!Guid.TryParse(request.Id, out var id) || doc.Objects.FindId(id) is not { IsDeleted: false } obj) return;
+        if ((obj.Attributes.Name ?? "") == name) return;
+        var attributes = obj.Attributes.Duplicate();
+        attributes.Name = name;
+        uint record = doc.UndoRecordingIsActive ? 0 : doc.BeginUndoRecord("Rename");
+        try { doc.Objects.ModifyAttributes(obj, attributes, true); }
+        finally { if (record != 0) doc.EndUndoRecord(record); }
+        doc.Views.Redraw();
+    }
+
+    void NewGroup(RhinoDoc doc, NewGroupRequest request)
+    {
+        var tree = FrepTrees.Get(doc);
+        int? parent = null;
+        if (request.Parent is { } key)
+        {
+            if (!TryNode(tree, key, out var p) || !tree.Find(p)!.IsGroup)
+            {
+                web.Send(new NoticeMessage("warning", "Nested groups go inside a group."));
+                return;
+            }
+            parent = p;
+        }
+        FrepTree next;
+        FrepNode node;
+        try { (next, node) = tree.AddGroup(parent); }
+        catch (ArgumentException ex)
+        {
+            web.Send(new NoticeMessage("warning", ex.Message));
+            return;
+        }
+        FrepTrees.Set(doc, next, parent == null ? "New group" : "New nested group");
+        SelectNode(doc, node.Id);
+        doc.Views.Redraw();
+        web.Send(new BeginRenameMessage(NodeKey(node.Id)));
+    }
+
+    void MakeBase(RhinoDoc doc, MakeBaseRequest request)
+    {
+        var tree = FrepTrees.Get(doc);
+        if (!TryNode(tree, request.Parent, out var parent) || ParseOperand(tree, request.Child) is not { } child) return;
+        if (tree.Find(parent) is not { IsGroup: true } group || group.Operands.IndexOf(child) is var at && at < 0)
+        {
+            web.Send(new NoticeMessage("warning", "Only rows inside a group can become its base."));
+            return;
+        }
+        if (at == 0 && group.ModeAt(0) == Csg.FrepMode.Add) return;
+        FrepTree next;
+        try { next = tree.Move(child, parent, parent, 0); }
+        catch (ArgumentException ex)
+        {
+            web.Send(new NoticeMessage("warning", ex.Message));
+            return;
+        }
+        FrepTrees.Set(doc, next, "Make base");
+    }
+
+    void Duplicate(RhinoDoc doc, DuplicateRequest request)
+    {
+        var tree = FrepTrees.Get(doc);
+        if (ParseOperand(tree, request.Id) is not { } item) return;
+        int? parent = request.Parent is { } key && TryNode(tree, key, out var p) && tree.Find(p) is { } pn && pn.Operands.Contains(item) ? p : null;
+        var mode = parent is { } pid ? tree.Find(pid)!.ModeOf(item) ?? Csg.FrepMode.Add : Csg.FrepMode.Add;
+        var fragment = Scene.FrepDuplicate.Capture(doc, [new Scene.FrepFragmentItem(item, parent, mode)]);
+        var made = Scene.FrepDuplicate.Instantiate(doc, fragment, Transform.Identity, "Duplicate");
+        if (made.Count == 0)
+        {
+            web.Send(new NoticeMessage("warning", "Nothing to duplicate."));
+            return;
+        }
+        Scene.FrepDuplicate.Select(doc, made);
+    }
+
+    static string? PlacementKey(List<Transform> placements)
+    {
+        if (placements.Count != 1) return "mixed";
+        var t = placements[0];
+        if (Selection.FrepInstances.Same(t, Transform.Identity)) return null;
+        return string.Join(",", Enumerable.Range(0, 12).Select(i => Math.Round(t[i / 4, i % 4], 6).ToString("R", System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    static List<Transform> Placements(FrepTree tree, int? nodeId, Dictionary<int, List<Transform>>? memo = null)
+    {
+        memo ??= [];
+        List<Transform> Of(int id)
+        {
+            if (memo.TryGetValue(id, out var got)) return got;
+            memo[id] = [];
+            var own = tree.Find(id)!.M;
+            var parents = tree.Nodes.Where(n => n.Operands.Contains(FrepOperand.Node(id))).ToList();
+            var above = parents.Count == 0 ? [Transform.Identity] : parents.SelectMany(p => Of(p.Id));
+            var result = new List<Transform>();
+            foreach (var a in above)
+            {
+                var t = a * own;
+                if (!result.Any(r => Selection.FrepInstances.Same(r, t))) result.Add(t);
+            }
+            return memo[id] = result;
+        }
+        return nodeId is { } n ? Of(n) : [Transform.Identity];
     }
 
     /// Deletes the nodes and primitives in the request, then folds parents that no longer have enough children.
@@ -936,8 +1291,40 @@ public sealed class UiController : IDisposable
             return;
         }
         // Fails (returns false) if another command is already running.
-        if (!RhinoApp.RunScript("_" + request.Command, false))
+        if (!RunInRhino("_" + request.Command))
             web.Send(new NoticeMessage("warning", $"Couldn't start {request.Command}; finish the current command first."));
+    }
+
+    static bool RunInRhino(string script)
+    {
+        RhinoApp.SetFocusToMainWindow();
+        return RhinoApp.RunScript(script, false);
+    }
+
+    void MeshRoot(RhinoDoc doc, MeshRootRequest request)
+    {
+        if (Command.InCommand())
+        {
+            web.Send(new NoticeMessage("warning", "Couldn't start FrepMesh; finish the current command first."));
+            return;
+        }
+        var tree = FrepTrees.Get(doc);
+        if (ParseOperand(tree, request.Id) is not { } root || !Selection.FrepSelection.Structure(doc).Roots.Contains(root))
+        {
+            web.Send(new NoticeMessage("warning", "Only visible top-level rows can be meshed."));
+            return;
+        }
+        Selection.FrepSelection.SelectRoot(doc, root, add: false);
+        if (!RunInRhino("_FrepMesh"))
+            web.Send(new NoticeMessage("warning", "Couldn't start FrepMesh; finish the current command first."));
+    }
+
+    void Clipboard(ClipboardRequest request)
+    {
+        var command = request.Action switch { "copy" => "CopyToClipboard", "cut" => "Cut", "paste" => "Paste", _ => null };
+        if (command == null) throw new JsonException($"unknown clipboard action '{request.Action}'");
+        if (!RunInRhino("_" + command))
+            web.Send(new NoticeMessage("warning", $"Couldn't run {command}; finish the current command first."));
     }
 
     void ShowFrepMode(RhinoDoc doc)

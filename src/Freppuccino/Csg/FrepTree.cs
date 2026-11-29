@@ -11,11 +11,34 @@ namespace Freppuccino.Csg;
 /// Offset: one child, a union, intersection, or difference; K moves its surface out (positive) or in.
 /// Twist/Bend/Repeat: domain warps of one operand, shaped by a referenced Rhino object
 /// (<see cref="FrepNode.Ref"/>: line for Twist/Bend, box for Repeat) + <see cref="FrepNode.Params"/>.
-public enum FrepOp { Union = 0, Intersect = 1, Difference = 2, Twist = 3, Bend = 4, Repeat = 5, Blend = 6, Offset = 7 }
+public enum FrepOp { Union = 0, Intersect = 1, Difference = 2, Twist = 3, Bend = 4, Repeat = 5, Blend = 6, Offset = 7, Group = 8 }
+
+public enum FrepMode { Add = 0, Subtract = 1, Intersect = 2 }
 
 public static class FrepOps
 {
     public static bool IsWarp(this FrepOp op) => op is FrepOp.Twist or FrepOp.Bend or FrepOp.Repeat;
+
+    public static bool IsPreset(this FrepOp op) => op is FrepOp.Union or FrepOp.Intersect or FrepOp.Difference;
+
+    public static FrepMode PresetMode(FrepOp op, int row) => op switch
+    {
+        _ when row == 0 => FrepMode.Add,
+        FrepOp.Intersect => FrepMode.Intersect,
+        FrepOp.Difference => FrepMode.Subtract,
+        _ => FrepMode.Add,
+    };
+
+    public static ImmutableArray<FrepMode> PresetModes(FrepOp op, int count) => [.. Enumerable.Range(0, count).Select(i => PresetMode(op, i))];
+
+    public static FrepOp? PresetOf(ImmutableArray<FrepMode> modes, int count)
+    {
+        foreach (var op in new[] { FrepOp.Union, FrepOp.Difference, FrepOp.Intersect })
+            if (Enumerable.Range(0, count).All(i => Mode(modes, i) == PresetMode(op, i))) return op;
+        return null;
+    }
+
+    static FrepMode Mode(ImmutableArray<FrepMode> modes, int i) => !modes.IsDefault && i < modes.Length ? modes[i] : FrepMode.Add;
 
     /// Param names per warp op (index = slot in FrepNode.Params). Angles in degrees.
     ///   Twist  angle: total twist from line start to end (linear, continues past the ends)
@@ -47,9 +70,24 @@ public readonly record struct FrepOperand(int NodeId, Guid ObjectId)
 /// default = identity): field = result(M⁻¹ p) · s(M), s = smallest singular value. A root's gumball transform composes
 /// into it ("transform the blend as one object"); it stays with the node if the node later becomes an operand.
 public sealed record FrepNode(int Id, FrepOp Op, double K, ImmutableArray<FrepOperand> Operands, bool Hidden = false,
-    Guid Ref = default, ImmutableArray<double> Params = default, ImmutableArray<double> Matrix = default)
+    Guid Ref = default, ImmutableArray<double> Params = default, ImmutableArray<double> Matrix = default,
+    ImmutableArray<FrepMode> Modes = default, string? Label = null)
 {
     public string Name => FrepTree.NodeName(Id);
+
+    public bool IsGroup => Op == FrepOp.Group;
+
+    public FrepMode ModeAt(int i) => IsGroup && !Modes.IsDefault && i < Modes.Length ? Modes[i] : FrepMode.Add;
+
+    public FrepMode? ModeOf(FrepOperand o) => Operands.IndexOf(o) is var i and >= 0 ? ModeAt(i) : null;
+
+    public FrepNode WithRows(ImmutableArray<FrepOperand> operands, ImmutableArray<FrepMode> modes) =>
+        this with { Operands = operands, Modes = IsGroup ? modes : default };
+
+    public FrepNode Rekeyed(ImmutableArray<FrepOperand> operands, FrepOperand? moved = null, FrepMode movedMode = FrepMode.Add) =>
+        WithRows(operands, [.. operands.Select(o => o == moved ? movedMode : ModeOf(o) ?? FrepMode.Add)]);
+
+    public FrepNode WithoutRowAt(int i) => WithRows(Operands.RemoveAt(i), IsGroup ? [.. Enumerable.Range(0, Operands.Length).Where(j => j != i).Select(ModeAt)] : default);
     public double Param(int i) => !Params.IsDefault && i < Params.Length ? Params[i] : 0;
 
     public bool HasMatrix => !Matrix.IsDefault && Matrix.Length == 12;
@@ -98,9 +136,12 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
 
     public bool IsReferenced(FrepOperand o) => Nodes.Any(n => n.Operands.Contains(o));
 
-    public (FrepTree Tree, FrepNode Node) Add(FrepOp op, double k, IEnumerable<FrepOperand> operands)
+    public (FrepTree Tree, FrepNode Node) Add(FrepOp op, double k, IEnumerable<FrepOperand> operands, IEnumerable<FrepMode>? modes = null)
     {
-        var node = new FrepNode(NextId, op, k, [.. operands]);
+        ImmutableArray<FrepOperand> ops = [.. operands];
+        var node = op.IsPreset() || op == FrepOp.Group
+            ? new FrepNode(NextId, FrepOp.Group, k, ops, Modes: modes != null ? [.. modes] : FrepOps.PresetModes(op, ops.Length))
+            : new FrepNode(NextId, op, k, ops);
         return (new FrepTree(Nodes.Add(node), NextId + 1), node);
     }
 
@@ -135,9 +176,77 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
 
     public FrepTree WithK(int id, double k) => Edit(id, n => n with { K = k });
 
-    public FrepTree WithOp(int id, FrepOp op, double k) => Edit(id, n => n with { Op = op, K = k });
+    public FrepTree WithOp(int id, FrepOp op, double k) => Edit(id, n => op.IsPreset() && n.IsGroup
+        ? n with { K = k, Modes = FrepOps.PresetModes(op, n.Operands.Length) }
+        : n with { Op = op, K = k });
+
+    public FrepTree WithModes(IEnumerable<(int NodeId, FrepOperand Operand, FrepMode Mode)> rows)
+    {
+        var t = this;
+        foreach (var (id, o, m) in rows)
+        {
+            var n = Get(id);
+            if (!n.IsGroup) throw new ArgumentException($"{n.Name} is not a group");
+            int i = n.Operands.IndexOf(o);
+            if (i < 0) throw new ArgumentException($"{Describe(o)} is not an operand of {n.Name}");
+            t = t.Edit(id, x => x.WithRows(x.Operands, [.. Enumerable.Range(0, x.Operands.Length).Select(j => j == i ? m : x.ModeAt(j))]));
+        }
+        return t;
+    }
 
     public FrepTree WithHidden(int id, bool hidden) => Edit(id, n => n with { Hidden = hidden });
+
+    public FrepTree WithLabel(int id, string? label) => Edit(id, n => n with { Label = string.IsNullOrWhiteSpace(label) ? null : label.Trim() });
+
+    public (FrepTree Tree, FrepNode Node) AddGroup(int? parentId, int? index = null)
+    {
+        var node = new FrepNode(NextId, FrepOp.Group, 0, [], Modes: []);
+        var tree = new FrepTree(Nodes.Add(node), NextId + 1);
+        return (parentId is { } p ? tree.AddOperand(p, FrepOperand.Node(node.Id), index) : tree, node);
+    }
+
+    public (FrepTree Tree, int Id) CloneFrom(FrepTree source, int id, Func<Guid, Guid> mapObject, Func<Guid, Guid> mapRef, Func<string, string> mapLabel)
+    {
+        var made = new Dictionary<int, int>();
+        var nodes = Nodes;
+        int next = NextId;
+        int Copy(int src)
+        {
+            if (made.TryGetValue(src, out var done)) return done;
+            var n = source.Get(src);
+            var ops = ImmutableArray.CreateBuilder<FrepOperand>();
+            var modes = ImmutableArray.CreateBuilder<FrepMode>();
+            for (int i = 0; i < n.Operands.Length; i++)
+            {
+                var o = n.Operands[i];
+                if (o.IsNode && source.Find(o.NodeId) == null) continue;
+                ops.Add(o.IsNode ? FrepOperand.Node(Copy(o.NodeId)) : FrepOperand.Object(mapObject(o.ObjectId)));
+                modes.Add(n.ModeAt(i));
+            }
+            int nid = next++;
+            var copy = n with { Id = nid, Ref = n.Ref == Guid.Empty ? n.Ref : mapRef(n.Ref), Label = src == id && n.Label != null ? mapLabel(n.Label) : n.Label };
+            nodes = nodes.Add(copy.WithRows(ops.ToImmutable(), modes.ToImmutable()));
+            return made[src] = nid;
+        }
+        int root = Copy(id);
+        return (new FrepTree(nodes, next).Sorted(), root);
+    }
+
+    public FrepTree Computational()
+    {
+        var byId = Nodes.ToDictionary(n => n.Id);
+        var memo = new Dictionary<int, bool>();
+        bool Content(int id)
+        {
+            if (memo.TryGetValue(id, out var c)) return c;
+            memo[id] = false;
+            var n = byId[id];
+            bool has = !n.Hidden && n.Operands.Any(o => !o.IsNode || (byId.ContainsKey(o.NodeId) && Content(o.NodeId)));
+            return memo[id] = has || !n.IsGroup;
+        }
+        var empty = Nodes.Where(n => n.IsGroup && !n.Hidden && !Content(n.Id)).Select(n => n.Id).ToHashSet();
+        return empty.Count == 0 ? this : this with { Nodes = [.. Nodes.Select(n => empty.Contains(n.Id) ? n with { Hidden = true } : n)] };
+    }
 
     public FrepTree WithM(int id, Rhino.Geometry.Transform m) => Edit(id, n => n.WithM(m));
 
@@ -158,14 +267,16 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
     {
         var node = Get(nodeId);
         Check(node, operands);
-        return Edit(nodeId, n => n with { Operands = operands }).Sorted();
+        return Edit(nodeId, n => n.Rekeyed(operands)).Sorted();
     }
 
     /// Inserts at index (default: end).
-    public FrepTree AddOperand(int nodeId, FrepOperand operand, int? index = null)
+    public FrepTree AddOperand(int nodeId, FrepOperand operand, int? index = null, FrepMode mode = FrepMode.Add)
     {
         var node = Get(nodeId);
-        return WithOperands(nodeId, Insert(node, node.Operands, operand, index));
+        var operands = Insert(node, node.Operands, operand, index);
+        Check(node, operands);
+        return Edit(nodeId, n => n.Rekeyed(operands, operand, operands[0] == operand ? FrepMode.Add : mode)).Sorted();
     }
 
     public FrepTree RemoveOperand(int nodeId, FrepOperand operand)
@@ -179,7 +290,7 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
     /// <paramref name="toNodeId"/> at <paramref name="index"/> (into the list after detaching; default end).
     /// toNodeId null = root (detach only). from == to reorders. Into a warp: replaces its child (index null or 0); the
     /// old child is dropped from it. All-or-nothing: every touched node is validated before anything changes.
-    public FrepTree Move(FrepOperand operand, int? fromNodeId, int? toNodeId, int? index = null)
+    public FrepTree Move(FrepOperand operand, int? fromNodeId, int? toNodeId, int? index = null, FrepMode? mode = null)
     {
         if (operand.IsNode) Get(operand.NodeId);
         var target = toNodeId is { } tid ? Get(tid) : null;
@@ -194,6 +305,8 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
         else parents = [.. Nodes.Where(n => n.Operands.Contains(operand))];
         if (target == null && parents.Count == 0) throw new ArgumentException($"{Describe(operand)} is already a root");
 
+        var detached = parents.Select(p => p.ModeOf(operand) ?? FrepMode.Add).Distinct().ToList();
+        var carried = mode ?? (detached.Count == 1 ? detached[0] : FrepMode.Add);
         var lists = parents.ToDictionary(p => p.Id, p => p.Operands.Remove(operand));
         if (target != null)
         {
@@ -207,8 +320,39 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
 
         foreach (var (id, ops) in lists) Check(Get(id), ops);
         var t = this;
-        foreach (var (id, ops) in lists) t = t.Edit(id, n => n with { Operands = ops });
+        foreach (var (id, ops) in lists) t = t.Edit(id, n => n.Rekeyed(ops, operand, id == target?.Id && ops.Length > 0 && ops[0] == operand ? FrepMode.Add : carried));
         return t.Sorted();
+    }
+
+    public FrepTree MoveOut(FrepOperand operand, int fromNodeId, int? toNodeId, int? index)
+    {
+        var from = Get(fromNodeId);
+        if (from.IsGroup || from.Op.IsWarp() || from.Operands.Length != 1 || from.Operands[0] != operand || toNodeId == fromNodeId)
+            return Move(operand, fromNodeId, toNodeId, index);
+        var carried = from.ModeAt(0);
+        var nodes = Nodes;
+        var gone = new Queue<int>([fromNodeId]);
+        while (gone.TryDequeue(out var id))
+        {
+            var self = FrepOperand.Node(id);
+            nodes = nodes.RemoveAll(n => n.Id == id);
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                var n = nodes[i];
+                int at = n.Operands.IndexOf(self);
+                if (at < 0) continue;
+                if (n.Id == toNodeId && index is { } x && at < x) index = x - 1;
+                n = n.WithoutRowAt(at);
+                nodes = nodes.SetItem(i, n);
+                if (n.Operands.Length > 0 || n.Id == toNodeId) continue;
+                if (n.Op.IsWarp()) throw new ArgumentException($"{n.Name} is a {n.Op} warp and would lose its only operand");
+                gone.Enqueue(n.Id);
+            }
+        }
+        var t = this with { Nodes = nodes };
+        if (toNodeId is not { } tid) return t;
+        if (t.Find(tid) == null) throw new ArgumentException($"{NodeName(tid)} would be left empty and removed");
+        return t.AddOperand(tid, operand, index, carried);
     }
 
     /// True if node <paramref name="id"/> is (transitively) under node <paramref name="ancestorId"/>.
@@ -230,7 +374,7 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
             throw new ArgumentException(operands.Length == 0
                 ? $"{node.Name} is a {node.Op} warp and would lose its only operand; delete it, or move something into it to replace it"
                 : $"{node.Name} is a {node.Op} warp: it takes exactly 1 operand");
-        if (!node.Op.IsWarp() && operands.Length == 0)
+        if (!node.Op.IsWarp() && !node.IsGroup && operands.Length == 0)
             throw new ArgumentException($"{node.Name} would have no operands; delete the node instead");
         var seen = new HashSet<FrepOperand>();
         foreach (var o in operands)
@@ -305,56 +449,63 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
     /// a node left with none is removed. Twist, bend, repeat, and blend keep their one child.
     public FrepTree Excise(IReadOnlySet<int> dropNodes, IReadOnlySet<Guid> dropObjects)
     {
-        List<FrepOperand> Expand(FrepOperand o, HashSet<int> stack)
+        List<(FrepOperand O, FrepMode M)> Expand(FrepOperand o, FrepMode m, HashSet<int> stack)
         {
             if (!o.IsNode)
-                return dropObjects.Contains(o.ObjectId) ? [] : [o];
+                return dropObjects.Contains(o.ObjectId) ? [] : [(o, m)];
             if (!dropNodes.Contains(o.NodeId))
-                return [o];
+                return [(o, m)];
             if (!stack.Add(o.NodeId))
                 return [];
             var found = Find(o.NodeId);
-            var acc = new List<FrepOperand>();
+            var acc = new List<(FrepOperand, FrepMode)>();
             if (found != null)
-                foreach (var c in found.Operands)
-                    acc.AddRange(Expand(c, stack));
+                for (int i = 0; i < found.Operands.Length; i++)
+                    acc.AddRange(Expand(found.Operands[i], acc.Count == 0 ? m : found.ModeAt(i), stack));
             stack.Remove(o.NodeId);
             return acc;
         }
 
         var kept = new List<FrepNode>(Nodes.Count);
+        var touched = new HashSet<int>();
         bool changed = false;
         foreach (var n in Nodes)
         {
             if (dropNodes.Contains(n.Id)) { changed = true; continue; }
-            var ops = new List<FrepOperand>();
-            foreach (var o in n.Operands)
-                ops.AddRange(Expand(o, []));
-            if (ops.Count == n.Operands.Length && ops.SequenceEqual(n.Operands))
+            var rows = new List<(FrepOperand O, FrepMode M)>();
+            for (int i = 0; i < n.Operands.Length; i++)
+                rows.AddRange(Expand(n.Operands[i], n.ModeAt(i), []));
+            if (rows.Count == n.Operands.Length && rows.Select(r => r.O).SequenceEqual(n.Operands) && rows.Select(r => r.M).SequenceEqual(Enumerable.Range(0, rows.Count).Select(n.ModeAt)))
                 kept.Add(n);
             else
             {
-                kept.Add(n with { Operands = [.. ops] });
+                kept.Add(n.WithRows([.. rows.Select(r => r.O)], [.. rows.Select(r => r.M)]));
+                touched.Add(n.Id);
                 changed = true;
             }
         }
         if (!changed) return this;
-        return new FrepTree(kept.ToImmutableList(), NextId).Collapse();
+        return new FrepTree(kept.ToImmutableList(), NextId).Collapse(touched);
     }
 
     /// Combine ops with one operand become that operand; empty nodes go away. Repeats until nothing else folds.
-    FrepTree Collapse()
+    FrepTree Collapse(HashSet<int> touched)
     {
         var nodes = Nodes;
         while (true)
         {
             // A one-operand node with a transform M is kept: folding it into its operand would drop M.
-            int i = nodes.FindIndex(n => n.Operands.Length == 0
-                || (n.Operands.Length == 1 && !n.HasMatrix && n.Op is FrepOp.Union or FrepOp.Intersect or FrepOp.Difference));
+            int i = nodes.FindIndex(n => touched.Contains(n.Id) && (n.Operands.Length == 0
+                || (n.Operands.Length == 1 && !n.HasMatrix && n.IsGroup && n.ModeAt(0) == FrepMode.Add && n.Label == null)));
             if (i < 0) break;
             var gone = nodes[i];
             FrepOperand? only = gone.Operands.Length == 1 ? gone.Operands[0] : null;
-            nodes = nodes.RemoveAt(i).Select(n => ReplaceOperand(n, gone.Id, only)).ToImmutableList();
+            nodes = nodes.RemoveAt(i).Select(n =>
+            {
+                var r = ReplaceOperand(n, gone.Id, only);
+                if (!ReferenceEquals(r, n)) touched.Add(n.Id);
+                return r;
+            }).ToImmutableList();
         }
         return ReferenceEquals(nodes, Nodes) ? this : this with { Nodes = nodes };
     }
@@ -363,18 +514,22 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
     {
         if (!n.Operands.Any(o => o.IsNode && o.NodeId == goneId)) return n;
         var ops = ImmutableArray.CreateBuilder<FrepOperand>(n.Operands.Length);
-        foreach (var o in n.Operands)
+        var modes = ImmutableArray.CreateBuilder<FrepMode>(n.Operands.Length);
+        for (int i = 0; i < n.Operands.Length; i++)
         {
+            var o = n.Operands[i];
             if (o.IsNode && o.NodeId == goneId)
             {
-                if (only is { } kept) ops.Add(kept);
+                if (only is not { } kept || ops.Contains(kept)) continue;
+                ops.Add(kept);
             }
             else ops.Add(o);
+            modes.Add(n.ModeAt(i));
         }
-        return n with { Operands = ops.ToImmutable() };
+        return n.WithRows(ops.ToImmutable(), modes.ToImmutable());
     }
 
-    const int Major = 1, Minor = 3; // 1.1: per-node Hidden; 1.2: Ref + Params; 1.3: Matrix
+    const int Major = 1, Minor = 5; // 1.1: per-node Hidden; 1.2: Ref + Params; 1.3: Matrix; 1.4: followed by a shader cache; 1.5: row modes after the cache
 
     public void Write(BinaryArchiveWriter w)
     {
@@ -384,7 +539,7 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
         foreach (var n in Nodes)
         {
             w.WriteInt(n.Id);
-            w.WriteInt((int)n.Op);
+            w.WriteInt((int)(n.IsGroup ? FrepOps.PresetOf(n.Modes, n.Operands.Length) ?? FrepOp.Union : n.Op));
             w.WriteDouble(n.K);
             w.WriteInt(n.Operands.Length);
             foreach (var o in n.Operands)
@@ -409,9 +564,68 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
         }
     }
 
-    public static FrepTree Read(BinaryArchiveReader r)
+    const int ModesMarkerBase = 0x5345444D, ModesMarker = 0x3253444D;
+
+    public void WriteModes(BinaryArchiveWriter w)
     {
-        r.Read3dmChunkVersion(out var major, out var minor);
+        w.WriteInt(ModesMarker);
+        w.WriteInt(Nodes.Count);
+        foreach (var n in Nodes)
+        {
+            w.WriteInt(n.IsGroup ? n.Operands.Length : 0);
+            if (n.IsGroup)
+                for (int i = 0; i < n.Operands.Length; i++) w.WriteInt((int)n.ModeAt(i));
+        }
+    }
+
+    const int LabelsMarker = 0x4C424C46;
+
+    public void WriteLabels(BinaryArchiveWriter w)
+    {
+        w.WriteInt(LabelsMarker);
+        w.WriteInt(Nodes.Count);
+        foreach (var n in Nodes) w.WriteString(n.Label ?? "");
+    }
+
+    public FrepTree ReadLabels(BinaryArchiveReader r)
+    {
+        if (r.ReadInt() != LabelsMarker) throw new InvalidDataException("node names not found where expected");
+        if (r.ReadInt() != Nodes.Count) throw new InvalidDataException("node names don't match the tree");
+        var nodes = Nodes.ToBuilder();
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            var label = r.ReadString();
+            if (!string.IsNullOrEmpty(label)) nodes[i] = nodes[i] with { Label = label };
+        }
+        return this with { Nodes = nodes.ToImmutable() };
+    }
+
+    public FrepTree ReadModes(BinaryArchiveReader r)
+    {
+        int marker = r.ReadInt();
+        if (marker != ModesMarker && marker != ModesMarkerBase) throw new InvalidDataException("row modes not found where expected");
+        int count = r.ReadInt();
+        if (count != Nodes.Count) throw new InvalidDataException("row modes don't match the tree");
+        var nodes = Nodes.ToBuilder();
+        for (int i = 0; i < count; i++)
+        {
+            int length = r.ReadInt();
+            if (length < 0 || length > nodes[i].Operands.Length) throw new InvalidDataException("row modes don't match the tree");
+            var modes = new FrepMode[length];
+            for (int j = 0; j < modes.Length; j++)
+            {
+                modes[j] = (FrepMode)r.ReadInt();
+                if (!Enum.IsDefined(modes[j])) throw new InvalidDataException("unknown row mode");
+            }
+            if (marker == ModesMarkerBase && modes.Length > 0) modes[0] = FrepMode.Add;
+            if (nodes[i].IsGroup && modes.Length == nodes[i].Operands.Length) nodes[i] = nodes[i] with { Modes = [.. modes] };
+        }
+        return this with { Nodes = nodes.ToImmutable() };
+    }
+
+    public static FrepTree Read(BinaryArchiveReader r, out int minor)
+    {
+        r.Read3dmChunkVersion(out var major, out minor);
         if (major != Major) throw new InvalidDataException($"F-rep tree version {major} unsupported");
         int nextId = r.ReadInt();
         int count = r.ReadInt();
@@ -425,7 +639,9 @@ public sealed record FrepTree(ImmutableList<FrepNode> Nodes, int NextId)
             var ops = ImmutableArray.CreateBuilder<FrepOperand>(nOps);
             for (int j = 0; j < nOps; j++)
                 ops.Add(new FrepOperand(r.ReadInt(), r.ReadGuid()));
-            nodes.Add(new FrepNode(id, op, k, ops.MoveToImmutable()));
+            nodes.Add(op.IsPreset()
+                ? new FrepNode(id, FrepOp.Group, k, ops.MoveToImmutable(), Modes: FrepOps.PresetModes(op, nOps))
+                : new FrepNode(id, op, k, ops.MoveToImmutable()));
         }
         if (minor >= 1)
             for (int i = 0; i < count; i++)

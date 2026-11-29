@@ -360,12 +360,12 @@ public static class FrepCarriers
                 .Where(i => i.Root.IsNode && movingRoots.Contains(i.Root.NodeId)).Select(i => i.Object).ToHashSet();
             TransformInstances(doc, objects, x, skip, reachable);
         }
-        if (carriers.Count == 0) return skip;
         if (copy)
         {
-            RhinoApp.WriteLine("Freppuccino: copying a blend isn't supported yet; the copy is discarded.");
+            Scene.FrepDuplicate.TransformCopy(doc, objects, x);
             return skip;
         }
+        if (carriers.Count == 0) return skip;
         var tree = FrepTrees.Get(doc);
         var moving = objects.Select(o => o.Id).ToHashSet();
         var scene = FrepScene.Get(doc);
