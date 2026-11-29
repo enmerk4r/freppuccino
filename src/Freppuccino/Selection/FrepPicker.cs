@@ -94,7 +94,7 @@ public sealed partial class FrepPicker : MouseCallback
             var depth = 0.0;
             candidates = [.. PickInstanceTies(doc, vp, client).Select(i => i.Root).Distinct().Select(r => RootCandidate(doc, r, depth++))];
         }
-        // Rhino's own pick here would also reach control shapes (cutters, added shapes, carriers, baked meshes), which
+        // Rhino's own pick here would also reach control shapes (cutters, added shapes, carriers), which
         // are not picked directly in a Freppuccino view. With those under the cursor, or any F-rep candidate, the click
         // is decided here; otherwise it is Rhino's.
         if (candidates.All(c => c.IsRhino) && hits.All(h => Ordinary(h.Object)))
@@ -436,7 +436,7 @@ public sealed partial class FrepPicker : MouseCallback
         pick.SetPickTransform(view.ActiveViewport.GetPickTransform(at));
         pick.UpdateClippingPlanes();
         return view.Document.Objects.PickObjects(pick).Any(r => r.Object() is { } o && o is not FrepCarrier &&
-            !ControlOutlines.IsControl(o) && !Commands.FrepMeshCommand.IsBaked(o));
+            !ControlOutlines.IsControl(o));
     }
 
     static void UiController_ClearNodes(RhinoDoc doc) => Ui.UiController.SetSelectedNodes(doc, []);

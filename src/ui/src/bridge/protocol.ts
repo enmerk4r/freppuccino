@@ -139,6 +139,7 @@ export type UiMessage =
   | { type: 'makeBase'; parent: Id; child: Id }
   | { type: 'duplicate'; id: Id; parent?: Id }
   | { type: 'clipboard'; action: 'copy' | 'cut' | 'paste' }
+  | { type: 'meshRoot'; id: Id }
   | { type: 'setDisplay'; cutters?: ShapeDisplay; otherShapes?: ShapeDisplay; geometry?: GeometryDisplay; hiddenLines?: HiddenLineDisplay }
   | { type: 'tabShown' }
   /** AI agent tool call (src/ui/src/ai/tools.ts → Ai/AiTools.cs); answered by aiToolResult. */
