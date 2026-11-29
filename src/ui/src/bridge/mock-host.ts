@@ -249,6 +249,7 @@ export function createMockHost(): Transport {
         break
       }
       case 'clipboard':
+      case 'meshRoot':
         break
       case 'rename':
         scene = map(scene, (x) => (x.id === m.id ? { ...x, name: m.name || undefined } : x))

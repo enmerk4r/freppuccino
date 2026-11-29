@@ -36,9 +36,6 @@ public class FrepMeshCommand : Command
 
     public const string BakedKey = "Freppuccino.Baked";
 
-    public static bool IsBaked(Rhino.DocObjects.RhinoObject? o) =>
-        o is Rhino.DocObjects.MeshObject && (o.Attributes.GetUserString(BakedKey) != null || o.Attributes.Name == "FrepMesh");
-
     protected override Result RunCommand(RhinoDoc doc, RunMode mode)
     {
         if (running)

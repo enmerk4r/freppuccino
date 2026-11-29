@@ -604,6 +604,9 @@ public sealed class UiController : IDisposable
                 case "clipboard":
                     Clipboard(Parse<ClipboardRequest>(message));
                     break;
+                case "meshRoot":
+                    MeshRoot(doc, Parse<MeshRootRequest>(message));
+                    break;
                 case "setModes":
                     SetModes(doc, Parse<SetModesRequest>(message));
                     break;
@@ -1290,6 +1293,24 @@ public sealed class UiController : IDisposable
         // Fails (returns false) if another command is already running.
         if (!RhinoApp.RunScript("_" + request.Command, false))
             web.Send(new NoticeMessage("warning", $"Couldn't start {request.Command}; finish the current command first."));
+    }
+
+    void MeshRoot(RhinoDoc doc, MeshRootRequest request)
+    {
+        if (Command.InCommand())
+        {
+            web.Send(new NoticeMessage("warning", "Couldn't start FrepMesh; finish the current command first."));
+            return;
+        }
+        var tree = FrepTrees.Get(doc);
+        if (ParseOperand(tree, request.Id) is not { } root || !Selection.FrepSelection.Structure(doc).Roots.Contains(root))
+        {
+            web.Send(new NoticeMessage("warning", "Only visible top-level rows can be meshed."));
+            return;
+        }
+        Selection.FrepSelection.SelectRoot(doc, root, add: false);
+        if (!RhinoApp.RunScript("_FrepMesh", false))
+            web.Send(new NoticeMessage("warning", "Couldn't start FrepMesh; finish the current command first."));
     }
 
     void Clipboard(ClipboardRequest request)
