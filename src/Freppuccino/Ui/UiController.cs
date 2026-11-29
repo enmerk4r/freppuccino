@@ -1204,13 +1204,22 @@ public sealed class UiController : IDisposable
                 if (tree.Find(id) is { } node)
                     CollectSubtree(tree, node, dropNodes, dropObjects);
 
+        string? reason = null;
+        var plan = request.Deep
+            ? new Scene.FrepUnwrap.Plan(tree.Excise(dropNodes, dropObjects), [])
+            : Scene.FrepUnwrap.Excise(doc, tree, dropNodes, dropObjects, out reason);
+        if (plan == null)
+        {
+            web.Send(new NoticeMessage("warning", $"Can't unwrap it: {reason}."));
+            return;
+        }
+
         // Hold pruning so the delete event doesn't record a second undo for ids we already removed.
         pruning++;
         uint record = doc.UndoRecordingIsActive ? 0 : doc.BeginUndoRecord("Delete");
         try
         {
-            var next = tree.Excise(dropNodes, dropObjects);
-            if (!ReferenceEquals(next, tree)) FrepTrees.Set(doc, next, "Delete");
+            Scene.FrepUnwrap.Apply(doc, plan, "Delete");
             foreach (var id in dropObjects)
                 if (doc.Objects.FindId(id) is { IsDeleted: false })
                     doc.Objects.Delete(id, true);

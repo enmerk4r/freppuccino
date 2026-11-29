@@ -69,11 +69,12 @@ public static partial class AiTools
             nodes.Add(o.NodeId);
         }
         var removed = tree.Nodes.Where(n => nodes.Contains(n.Id)).ToList();
+        var plan = FrepUnwrap.Excise(doc, tree, nodes, new HashSet<Guid>(), out var reason)
+            ?? throw new AiToolException($"can't unwrap: {reason}");
         Mutate(doc, "unwrap", () =>
         {
-            var next = tree.Excise(nodes, new HashSet<Guid>());
-            FrepTrees.Set(doc, next, UndoPrefix + "unwrap");
-            DeleteOrphanRefs(doc, next, removed.Select(n => n.Ref));
+            FrepUnwrap.Apply(doc, plan, UndoPrefix + "unwrap");
+            DeleteOrphanRefs(doc, plan.Tree, removed.Select(n => n.Ref));
         });
         return new JsonObject { ["unwrapped"] = new JsonArray([.. removed.Select(n => (JsonNode)n.Name)]) };
     }
